@@ -48,13 +48,22 @@ public enum CanonicalValue: Sendable, Hashable {
 
     /// A deterministic serialisation: object keys are sorted, strings are escaped so the
     /// mapping is injective. Used to sort unordered arrays and as hashing input.
+    /// Subtrees deeper than `canonicalDepthLimit` are written as `<deep>`, so the
+    /// recursion is bounded even for hand-built trees (two trees that differ only
+    /// below that depth serialise the same).
     public var canonicalString: String {
         var out = ""
-        Self.write(self, into: &out)
+        Self.write(self, depth: 0, into: &out)
         return out
     }
 
-    private static func write(_ value: CanonicalValue, into out: inout String) {
+    public static let canonicalDepthLimit = 128
+
+    private static func write(_ value: CanonicalValue, depth: Int, into out: inout String) {
+        if depth > canonicalDepthLimit {
+            out += "<deep>"
+            return
+        }
         switch value {
         case .null:
             out += "null"
@@ -74,7 +83,7 @@ public enum CanonicalValue: Sendable, Hashable {
             out += "["
             for (offset, item) in items.enumerated() {
                 if offset > 0 { out += "," }
-                write(item, into: &out)
+                write(item, depth: depth + 1, into: &out)
             }
             out += "]"
         case .object(let members):
@@ -83,7 +92,7 @@ public enum CanonicalValue: Sendable, Hashable {
                 if offset > 0 { out += "," }
                 out += "\"" + escape(key) + "\":"
                 if let member = members[key] {
-                    write(member, into: &out)
+                    write(member, depth: depth + 1, into: &out)
                 }
             }
             out += "}"

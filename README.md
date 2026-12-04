@@ -150,7 +150,7 @@ try await telemetry.upload(batch)
 Add it to a project:
 
 ```swift
-.package(url: "https://github.com/rajatslakhina/shadow-cutover-harness-kit.git", from: "1.0.4")
+.package(url: "https://github.com/rajatslakhina/shadow-cutover-harness-kit.git", from: "1.0.5")
 ```
 
 ## Design decisions
@@ -182,7 +182,8 @@ Add it to a project:
   `maxRecordedEvents` (default 256); past it the request is served but not compared.
 - Divergences per comparison: 32, then the fingerprint is marked truncated. Normaliser
   and differ recursion depth: 128; deeper subtrees are reported as `depthExceeded`
-  (not compared), never assumed equal.
+  (not compared), never assumed equal. `canonicalString` stops at the same depth and
+  writes `<deep>` for anything below it.
 - Evidence window: a fixed ring buffer (capacity clamped to 1–100,000). Transition log: 32 entries. Fingerprints tracked:
   256 (least recently seen evicted), at most 64 queued for upload. Regression corpus: 50.
 - No trapping arithmetic on inputs: config values are validated (NaN, ranges, a dwell of
@@ -229,9 +230,9 @@ Add it to a project:
 - Regression cases contain user data by design. Capture them only in internal builds.
 - The regression corpus and the reporter's counts live in memory. Export the corpus with
   `exportJSON()` before the process ends. `drainPending()` hands over each fingerprint at
-  most once while it is tracked, without counts; one seen while the queue is full waits
-  for room (counted in `droppedPending`), and one evicted from tracking is queued again
-  if it returns.
+  most once while it is tracked, without counts. One seen while the queue is full is
+  counted in `droppedPending` and handed over by a later drain, unless it is evicted from
+  tracking first; an evicted one is queued again if it returns.
 
 ## What's in the package
 
@@ -242,7 +243,7 @@ Add it to a project:
 
 ## Tests
 
-100 XCTest cases (88 for `ShadowCutover`, 12 for `ShadowCutoverUI`). The ones that matter
+102 XCTest cases (90 for `ShadowCutover`, 12 for `ShadowCutoverUI`). The ones that matter
 most check a property against an implementation built to break it:
 
 - a candidate that writes an analytics event in shadow: the write never reaches the live
@@ -260,8 +261,8 @@ most check a property against an implementation built to break it:
   output that cannot be encoded counts against the candidate;
 - every serving path (shared failure, fallback, failed commit, legacy error, caller
   cancellation) returns its slot, and a request still serving holds its slot so a
-  concurrent one is reported saturated; `waitForShadows()` returns only after the
-  evidence has landed (checked over 50 rounds);
+  concurrent one is reported saturated; `waitForShadows()` stays blocked while a shadow
+  is parked between recording its evidence and reporting its fingerprint;
 - a candidate that puts an e-mail address in its output: the fingerprint names the path
   and contains neither the address nor any digit;
 - the regression replayer reports the buggy candidate as still diverging, and passes only
@@ -276,7 +277,7 @@ most check a property against an implementation built to break it:
 Run on macOS with Xcode 27.2 (Swift 6.4.2), after `rm -rf .build`:
 
 - `swift build -Xswiftc -warnings-as-errors`: **Build complete**, no warnings.
-- `swift test -Xswiftc -warnings-as-errors`: **100 tests, 0 failures**.
+- `swift test -Xswiftc -warnings-as-errors`: **102 tests, 0 failures**.
 - CI (`.github/workflows/ci.yml`, on GitHub's `macos-15` runner) repeats the clean build and
   the tests with warnings as errors, and builds both libraries for the iOS Simulator.
   Results are on the [Actions page](https://github.com/rajatslakhina/shadow-cutover-harness-kit/actions).

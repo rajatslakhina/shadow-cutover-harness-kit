@@ -148,6 +148,12 @@ public actor ShadowHarness<Input: Sendable, Output: Encodable & Sendable> {
     private var sampler: SplitMix64
     private var inFlight: [UInt64: Task<ComparisonOutcome, Never>] = [:]
     private var reserved: Set<UInt64> = []
+    /// Test seam: awaited in `finishShadow` between recording and reporting.
+    private var afterRecordHook: (@Sendable () async -> Void)?
+
+    func setAfterRecordHook(_ hook: (@Sendable () async -> Void)?) {
+        afterRecordHook = hook
+    }
     private var nextShadowID: UInt64 = 0
     private var tally = HarnessCounters()
 
@@ -438,6 +444,7 @@ public actor ShadowHarness<Input: Sendable, Output: Encodable & Sendable> {
         if let sample {
             await controller.record(sample, epoch: epoch)
         }
+        if let afterRecordHook { await afterRecordHook() }
         switch result.outcome {
         case .diverged(let fingerprint), .shadowFailed(let fingerprint):
             if let reporter { await reporter.ingest(fingerprint) }

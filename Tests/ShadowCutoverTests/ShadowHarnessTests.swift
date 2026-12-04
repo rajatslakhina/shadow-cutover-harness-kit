@@ -222,7 +222,30 @@ final class ShadowHarnessTests: XCTestCase {
         XCTAssertEqual(stats.total, 0)
     }
 
-    func testWaitForShadowsReturnsOnlyAfterEvidenceHasLanded() async throws {
+    func testWaitForShadowsBlocksWhileEvidenceIsStillBeingReported() async throws {
+        actor Flag { var isSet = false; func set() { isSet = true } }
+        let gate = Gate()
+        let reporter = FingerprintReporter()
+        let harness = try makeHarness(config: testConfig(maxStage: .shadow), candidate: buggyCandidate, reporter: reporter)
+        // Park the shadow between recording to the controller and reporting the fingerprint.
+        await harness.setAfterRecordHook { await gate.wait() }
+        _ = try await harness.execute(1, subject: "u", live: MemoryStore(base))
+        while await gate.waiting == 0 { await Task.yield() }
+        let returned = Flag()
+        let waiter = Task {
+            await harness.waitForShadows()
+            await returned.set()
+        }
+        try await Task.sleep(for: .milliseconds(100))
+        let early = await returned.isSet
+        XCTAssertFalse(early, "waitForShadows must not return while the fingerprint is unreported")
+        await gate.open()
+        await waiter.value
+        let top = await reporter.top(1)
+        XCTAssertEqual(top.first?.count, 1)
+    }
+
+    func testEachRoundsEvidenceIsVisibleAfterWaitForShadows() async throws {
         let reporter = FingerprintReporter()
         let harness = try makeHarness(config: testConfig(maxStage: .shadow), candidate: buggyCandidate, reporter: reporter)
         for round in 1...50 {

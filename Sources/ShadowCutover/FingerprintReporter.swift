@@ -5,8 +5,10 @@
 /// schedule and uploads the batch, so there is no re-entrancy window between "seen"
 /// and "queued". Memory is fixed: at most `capacity` distinct fingerprints are
 /// tracked (least recently seen is evicted, and queued again if it comes back) and at
-/// most `maxPending` wait for upload. A fingerprint seen while the queue is full waits:
-/// it is counted in `droppedPending` and queued the next time it is seen with room.
+/// most `maxPending` wait for upload. A fingerprint seen while the queue is full is
+/// counted in `droppedPending` and stays tracked as not yet queued; `drainPending()`
+/// refills the queue from those (most recently seen first), so it is still uploaded
+/// unless it is evicted from tracking first.
 public actor FingerprintReporter {
     public struct Entry: Sendable, Hashable {
         public let fingerprint: DivergenceFingerprint
@@ -49,10 +51,20 @@ public actor FingerprintReporter {
         return queuedNow
     }
 
-    /// Hands over every queued fingerprint and empties the queue.
+    /// Hands over every queued fingerprint, then refills the queue with tracked
+    /// fingerprints that were seen while it was full (for the next drain).
     public func drainPending() -> [DivergenceFingerprint] {
-        defer { pending.removeAll() }
-        return pending
+        let batch = pending
+        pending.removeAll()
+        let waiting = entries
+            .filter { !$0.value.queued }
+            .sorted { $0.value.lastSeen > $1.value.lastSeen }
+            .prefix(maxPending)
+        for (id, entry) in waiting {
+            entries[id] = (entry.fingerprint, entry.count, entry.lastSeen, true)
+            pending.append(entry.fingerprint)
+        }
+        return batch
     }
 
     /// The `limit` most frequent fingerprints, most frequent first (ties by id).

@@ -147,6 +147,14 @@ final class NormalizerDifferTests: XCTestCase {
         XCTAssertFalse(Differ.boundedEqual(.object(["a": .integer(1)]), .object(["b": .integer(1)]), remainingDepth: 5))
     }
 
+    func testCanonicalStringIsDepthBounded() {
+        var deep = CanonicalValue.integer(1)
+        for _ in 0..<10_000 { deep = .array([deep]) }
+        let text = deep.canonicalString // must not overflow the stack
+        XCTAssertTrue(text.contains("<deep>"))
+        XCTAssertEqual(CanonicalValue.array([.integer(1)]).canonicalString, "[1]")
+    }
+
     func testWildcardMatchesIndicesAndKeysButNotDepth() {
         let pattern: FieldPath = ["items", "*", "id"]
         XCTAssertTrue(pattern.matches([.key("items"), .index(3), .key("id")]))

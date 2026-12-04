@@ -132,16 +132,21 @@ final class ReporterAndCorpusTests: XCTestCase {
         XCTAssertEqual(dropped, 2)
     }
 
-    func testAFingerprintSeenWhileTheQueueIsFullIsQueuedLater() async {
+    func testAFingerprintSeenOnlyWhileTheQueueWasFullIsStillUploaded() async {
         let reporter = FingerprintReporter(capacity: 10, maxPending: 1)
         await reporter.ingest(fp("a"))
         let whileFull = await reporter.ingest(fp("b"))
         XCTAssertFalse(whileFull)
-        _ = await reporter.drainPending()
-        let later = await reporter.ingest(fp("b"))
-        XCTAssertTrue(later, "b waited for room instead of being lost")
+        let first = await reporter.drainPending()
+        XCTAssertEqual(first.map(\.signature), [["valueMismatch@a"]])
+        // b is never seen again, yet the next drain hands it over...
+        let second = await reporter.drainPending()
+        XCTAssertEqual(second.map(\.signature), [["valueMismatch@b"]])
+        // ...exactly once.
         let again = await reporter.ingest(fp("b"))
-        XCTAssertFalse(again, "and is queued only once while tracked")
+        XCTAssertFalse(again)
+        let third = await reporter.drainPending()
+        XCTAssertTrue(third.isEmpty)
     }
 
     func testCorpusKeepsOneCasePerFingerprintUpToCapacity() async {
