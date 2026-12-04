@@ -1,10 +1,12 @@
-/// De-duplicates fingerprints and queues each new one once for upload.
+/// De-duplicates fingerprints and queues each for upload at most once while it is
+/// tracked.
 ///
 /// The reporter never awaits anything: the app drains `drainPending()` on its own
 /// schedule and uploads the batch, so there is no re-entrancy window between "seen"
 /// and "queued". Memory is fixed: at most `capacity` distinct fingerprints are
-/// tracked (least recently seen is evicted) and at most `maxPending` wait for upload
-/// (further new ones are counted in `droppedPending`, not queued).
+/// tracked (least recently seen is evicted, and queued again if it comes back) and at
+/// most `maxPending` wait for upload. A fingerprint seen while the queue is full waits:
+/// it is counted in `droppedPending` and queued the next time it is seen with room.
 public actor FingerprintReporter {
     public struct Entry: Sendable, Hashable {
         public let fingerprint: DivergenceFingerprint
@@ -13,7 +15,7 @@ public actor FingerprintReporter {
 
     public nonisolated let capacity: Int
     public nonisolated let maxPending: Int
-    private var entries: [UInt64: (fingerprint: DivergenceFingerprint, count: Int, lastSeen: UInt64)] = [:]
+    private var entries: [UInt64: (fingerprint: DivergenceFingerprint, count: Int, lastSeen: UInt64, queued: Bool)] = [:]
     private var pending: [DivergenceFingerprint] = []
     private var tick: UInt64 = 0
     public private(set) var droppedPending = 0
@@ -23,25 +25,28 @@ public actor FingerprintReporter {
         self.maxPending = max(1, maxPending)
     }
 
-    /// Returns true when the fingerprint was not being tracked and was queued.
+    /// Returns true when this call queued the fingerprint for upload.
     @discardableResult
     public func ingest(_ fingerprint: DivergenceFingerprint) -> Bool {
         tick &+= 1
-        if let existing = entries[fingerprint.id] {
-            let count = existing.count < Int.max ? existing.count + 1 : Int.max
-            entries[fingerprint.id] = (existing.fingerprint, count, tick)
-            return false
+        let existing = entries[fingerprint.id]
+        let count = existing.map { $0.count < Int.max ? $0.count + 1 : Int.max } ?? 1
+        var queued = existing?.queued ?? false
+        var queuedNow = false
+        if !queued {
+            if pending.count < maxPending {
+                pending.append(fingerprint)
+                queued = true
+                queuedNow = true
+            } else {
+                droppedPending.saturatingIncrement()
+            }
         }
-        entries[fingerprint.id] = (fingerprint, 1, tick)
+        entries[fingerprint.id] = (existing?.fingerprint ?? fingerprint, count, tick, queued)
         if entries.count > capacity, let oldest = entries.min(by: { $0.value.lastSeen < $1.value.lastSeen })?.key {
             entries[oldest] = nil
         }
-        if pending.count < maxPending {
-            pending.append(fingerprint)
-            return true
-        }
-        droppedPending.saturatingIncrement()
-        return false
+        return queuedNow
     }
 
     /// Hands over every queued fingerprint and empties the queue.

@@ -10,9 +10,11 @@ public struct ShadowBudget: Sendable {
     /// 1 ms to 60 s. A zero or negative timeout would fail every candidate shadow; a
     /// huge one could overflow the sleep deadline.
     public static let timeoutRange: ClosedRange<Duration> = .milliseconds(1) ... .seconds(60)
-    /// Admitted requests (reserved or running shadows) allowed at once. Past this, new
-    /// requests are not admitted (`.saturated`): they are served but produce no evidence,
-    /// rather than queueing work behind the user.
+    /// Admitted requests allowed to hold a slot at once. A slot is held from admission,
+    /// through the serving call, until the request's shadow evidence is recorded.
+    /// Past this, new requests are not admitted (`.saturated`): they are served but
+    /// produce no evidence, rather than queueing work behind the user. `candidateOnly`
+    /// has no shadow and takes no slot.
     public var maxConcurrentShadows: Int
     /// Writes a shadow run may capture before it is stopped.
     public var maxShadowWrites: Int
@@ -99,6 +101,8 @@ public struct HarnessCounters: Sendable, Hashable {
     public internal(set) var shadowFailures = 0
     /// Admitted requests where the candidate threw while serving and legacy handled it.
     public internal(set) var servingFailures = 0
+    /// Requests per reason. Not exclusive: a request that was not sampled and ran in a
+    /// stage with no shadow counts under both `notSampled` and `noShadowAtStage`.
     public internal(set) var skipped: [SkipReason: Int] = [:]
 
     public init() {}
@@ -188,7 +192,8 @@ public actor ShadowHarness<Input: Sendable, Output: Encodable & Sendable> {
         // the controller sees (success or failure, from the serving side or the
         // shadow) comes from an admitted request, so the failure rate is not skewed by
         // sampling or by saturation dropping only the successes.
-        let admission = admit(samplingRate: snapshot.samplingRate)
+        // `candidateOnly` has no shadow, so it needs no slot: admission is sampling alone.
+        let admission = admit(samplingRate: snapshot.samplingRate, needsSlot: snapshot.stage != .candidateOnly)
         do {
             let served = try await route(input, subject: subject, live: live, snapshot: snapshot, admission: admission)
             release(admission)
@@ -216,16 +221,27 @@ public actor ShadowHarness<Input: Sendable, Output: Encodable & Sendable> {
         case skipped(SkipReason)
     }
 
-    private func admit(samplingRate: Double) -> Admission {
-        guard sampler.nextUnit() < samplingRate else { return .skipped(.notSampled) }
-        // Reserved slots count towards the cap, so an admitted request is guaranteed
-        // a slot for its shadow when the serving side finishes.
-        guard inFlight.count + reserved.count < budget.maxConcurrentShadows else { return .skipped(.saturated) }
+    private func admit(samplingRate: Double, needsSlot: Bool) -> Admission {
+        guard sampler.nextUnit() < samplingRate else { return notAdmitted(.notSampled) }
         let id = nextShadowID
         nextShadowID &+= 1
+        guard needsSlot else { return .admitted(id) }
+        // Reserved slots count towards the cap, so an admitted request is guaranteed
+        // a slot for its shadow when the serving side finishes. The slot is held from
+        // here, through the serving call, until the shadow's evidence is recorded.
+        guard inFlight.count + reserved.count < budget.maxConcurrentShadows else { return notAdmitted(.saturated) }
         reserved.insert(id)
         return .admitted(id)
     }
+
+    /// Tallied here, once per request, on every path.
+    private func notAdmitted(_ reason: SkipReason) -> Admission {
+        tally.skipped[reason, default: 0].saturatingIncrement()
+        return .skipped(reason)
+    }
+
+    /// Admitted requests currently holding a slot: reserved (serving) or running a shadow.
+    public var admittedInFlight: Int { inFlight.count + reserved.count }
 
     /// Returns an unused reservation. Idempotent: a reservation already turned into a
     /// running shadow is no longer in `reserved`.
@@ -366,7 +382,7 @@ public actor ShadowHarness<Input: Sendable, Output: Encodable & Sendable> {
         let id: UInt64
         switch admission {
         case .skipped(let reason):
-            return skip(reason)
+            return .skipped(reason) // already tallied at admission
         case .admitted(let reservation):
             id = reservation
         }
@@ -399,7 +415,10 @@ public actor ShadowHarness<Input: Sendable, Output: Encodable & Sendable> {
     }
 
     private func finishShadow(id: UInt64, result: ShadowJobResult, epoch: UInt64) async {
-        inFlight[id] = nil
+        // The slot is released only at the end, after the evidence has landed, so
+        // `waitForShadows()` cannot return while a record or ingest is still pending,
+        // and the slot stays counted until its work is really done.
+        defer { inFlight[id] = nil }
         let sample: Sample?
         switch result.outcome {
         case .match:
@@ -415,7 +434,7 @@ public actor ShadowHarness<Input: Sendable, Output: Encodable & Sendable> {
             tally.skipped[reason, default: 0].saturatingIncrement()
             sample = nil
         }
-        // All state above is updated before the first suspension point below.
+        // All counters above are updated before the first suspension point below.
         if let sample {
             await controller.record(sample, epoch: epoch)
         }

@@ -161,10 +161,14 @@ public actor CutoverController {
     private var log: [Transition] = []
     private let now: @Sendable () -> ContinuousClock.Instant
 
+    /// Upper bound for `windowCapacity` (the window is preallocated); larger values
+    /// are clamped to it.
+    public static let maxWindowCapacity = 100_000
+
     /// Transitions kept for display/diagnostics; older ones are dropped.
     public static let transitionLogCapacity = 32
 
-    /// Validates `config` against `windowCapacity` (clamped to at least 1) and throws
+    /// Validates `config` against `windowCapacity` (clamped to 1...`maxWindowCapacity`) and throws
     /// `CutoverConfig.ValidationError` if it is unusable. `initialStage` is capped at
     /// `config.maxStage`.
     public init(
@@ -175,7 +179,7 @@ public actor CutoverController {
         windowCapacity: Int = 1_000,
         now: @escaping @Sendable () -> ContinuousClock.Instant = { ContinuousClock.now }
     ) throws {
-        let capacity = max(1, windowCapacity)
+        let capacity = min(max(1, windowCapacity), Self.maxWindowCapacity)
         let valid = try config.validated(windowCapacity: capacity)
         self.init(
             feature: feature,

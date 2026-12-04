@@ -189,6 +189,13 @@ final class CutoverControllerTests: XCTestCase {
         XCTAssertEqual(before, after)
     }
 
+    func testWindowCapacityIsClampedSoItCannotTrapTheAllocation() throws {
+        let huge = try CutoverController(feature: "f", candidateRevision: "r", config: testConfig(), windowCapacity: .max)
+        XCTAssertEqual(huge.windowCapacity, CutoverController.maxWindowCapacity)
+        let tiny = try CutoverController(feature: "f", candidateRevision: "r", config: testConfig(minComparisons: 1, minRollbackEvidence: 1), windowCapacity: -3)
+        XCTAssertEqual(tiny.windowCapacity, 1)
+    }
+
     func testWindowStatsArithmeticSaturatesInsteadOfTrapping() {
         let stats = WindowStats(matches: .max, divergences: 1, candidateFailures: 1, capacity: 1)
         XCTAssertEqual(stats.comparisons, .max)

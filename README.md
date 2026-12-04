@@ -1,6 +1,6 @@
 # ShadowCutover
 
-**Don't read every line an agent wrote. Make its behaviour checkable on real traffic.**
+**Don't review an agent's rewrite line by line. Make its behaviour checkable on real traffic.**
 A Swift package for replacing legacy code in an iOS app with code a coding agent wrote:
 run the new code in the shadow of the old one on real requests, compare what each did
 (including its side effects), ship only the *shape* of each difference off the phone,
@@ -21,7 +21,8 @@ Rust version passed about 98% of its tests while only about a quarter of inputs 
 on production traffic. What closed the gap was shadowing: run both versions on live
 requests, record the *shape* of each difference rather than the user's data, group the
 differences by fingerprint (one bug tends to leave the same fingerprint on every request
-it affects), and have agents fix each kind and add a test that fails on the old code. In
+it affects), and have agents fix each kind and add a test that fails on the old code,
+with engineers reviewing each fix before it reached production. In
 the post's words, verification, not generation, had become the bottleneck.
 
 Most iOS apps have their own legacy service: a hand-rolled JSON parser, an Objective-C
@@ -99,10 +100,12 @@ flowchart LR
    config allows. Rollback needs no more evidence than promotion (`validated()` enforces
    it) and goes straight back to `shadow`. Lowering `maxStage` demotes at once: that is the
    kill switch. While serving, a candidate error counts against the candidate only if
-   legacy then handles the same input; an input both reject is a match.
+   legacy then handles the same input; an input both reject is a match. (In
+   `candidateOnly`, where there is no fallback, every non-cancellation error counts.)
 
    Evidence is unbiased by sampling: each request gets one admission decision up front
-   (sampled, and a shadow slot reserved). Only admitted requests feed the window, whether
+   (sampled, and a shadow slot reserved, held through the serving call until the shadow's
+   evidence is recorded; `candidateOnly` has no shadow and takes no slot). Only admitted requests feed the window, whether
    their evidence comes from the serving side (a fallback, a shared failure, a
    `candidateOnly` success) or from the shadow comparison.
 
@@ -147,7 +150,7 @@ try await telemetry.upload(batch)
 Add it to a project:
 
 ```swift
-.package(url: "https://github.com/rajatslakhina/shadow-cutover-harness-kit.git", from: "1.0.3")
+.package(url: "https://github.com/rajatslakhina/shadow-cutover-harness-kit.git", from: "1.0.4")
 ```
 
 ## Design decisions
@@ -167,8 +170,10 @@ Add it to a project:
 
 ## Bounded by construction
 
-- Admitted requests per harness (reserved or running shadows):
-  `ShadowBudget.maxConcurrentShadows` (default 2). When it is full, requests are served
+- Admitted requests holding a slot per harness (from admission, through the serving call,
+  until the shadow's evidence is recorded): `ShadowBudget.maxConcurrentShadows`
+  (default 2). Under concurrent load this caps how many requests produce evidence, so the
+  effective sampling rate can fall below `samplingRate`. When it is full, requests are served
   but not admitted (`.saturated`): nothing is queued, and neither successes nor failures
   from those requests count.
 - Shadow wall-clock: `timeout` (default 250 ms, clamped to 1 ms–60 s). A candidate shadow
@@ -178,7 +183,7 @@ Add it to a project:
 - Divergences per comparison: 32, then the fingerprint is marked truncated. Normaliser
   and differ recursion depth: 128; deeper subtrees are reported as `depthExceeded`
   (not compared), never assumed equal.
-- Evidence window: a fixed ring buffer. Transition log: 32 entries. Fingerprints tracked:
+- Evidence window: a fixed ring buffer (capacity clamped to 1–100,000). Transition log: 32 entries. Fingerprints tracked:
   256 (least recently seen evicted), at most 64 queued for upload. Regression corpus: 50.
 - No trapping arithmetic on inputs: config values are validated (NaN, ranges, a dwell of
   at most 30 days) before use, rates are compared as `count > rate × total` so nothing
@@ -223,8 +228,10 @@ Add it to a project:
   set `RedactionPolicy(allowedKeys:)`.
 - Regression cases contain user data by design. Capture them only in internal builds.
 - The regression corpus and the reporter's counts live in memory. Export the corpus with
-  `exportJSON()` before the process ends; `drainPending()` hands over each new
-  fingerprint once per process, without counts.
+  `exportJSON()` before the process ends. `drainPending()` hands over each fingerprint at
+  most once while it is tracked, without counts; one seen while the queue is full waits
+  for room (counted in `droppedPending`), and one evicted from tracking is queued again
+  if it returns.
 
 ## What's in the package
 
@@ -235,7 +242,7 @@ Add it to a project:
 
 ## Tests
 
-93 XCTest cases (81 for `ShadowCutover`, 12 for `ShadowCutoverUI`). The ones that matter
+100 XCTest cases (88 for `ShadowCutover`, 12 for `ShadowCutoverUI`). The ones that matter
 most check a property against an implementation built to break it:
 
 - a candidate that writes an analytics event in shadow: the write never reaches the live
@@ -251,6 +258,10 @@ most check a property against an implementation built to break it:
   successes are;
 - a read that threw on the serving side replays as the same failure, and a candidate
   output that cannot be encoded counts against the candidate;
+- every serving path (shared failure, fallback, failed commit, legacy error, caller
+  cancellation) returns its slot, and a request still serving holds its slot so a
+  concurrent one is reported saturated; `waitForShadows()` returns only after the
+  evidence has landed (checked over 50 rounds);
 - a candidate that puts an e-mail address in its output: the fingerprint names the path
   and contains neither the address nor any digit;
 - the regression replayer reports the buggy candidate as still diverging, and passes only
@@ -265,7 +276,7 @@ most check a property against an implementation built to break it:
 Run on macOS with Xcode 27.2 (Swift 6.4.2), after `rm -rf .build`:
 
 - `swift build -Xswiftc -warnings-as-errors`: **Build complete**, no warnings.
-- `swift test -Xswiftc -warnings-as-errors`: **93 tests, 0 failures**.
+- `swift test -Xswiftc -warnings-as-errors`: **100 tests, 0 failures**.
 - CI (`.github/workflows/ci.yml`, on GitHub's `macos-15` runner) repeats the clean build and
   the tests with warnings as errors, and builds both libraries for the iOS Simulator.
   Results are on the [Actions page](https://github.com/rajatslakhina/shadow-cutover-harness-kit/actions).

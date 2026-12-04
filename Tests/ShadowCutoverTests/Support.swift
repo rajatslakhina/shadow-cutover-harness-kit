@@ -27,6 +27,31 @@ actor MemoryStore: EffectPort {
     }
 }
 
+/// A live store whose writes always fail (to make `StagingPort.commit()` throw).
+struct FailingWrites: EffectPort {
+    func read(_ key: String) async throws -> Data? { bytes("2") }
+    func write(_ key: String, _ value: Data) async throws { throw TestError.boom }
+}
+
+/// Holds callers until `open()`; `waiting` lets a test see that a caller is parked.
+actor Gate {
+    private var continuations: [CheckedContinuation<Void, Never>] = []
+    private var isOpen = false
+    var waiting: Int { continuations.count }
+
+    func wait() async {
+        if isOpen { return }
+        await withCheckedContinuation { continuations.append($0) }
+    }
+
+    func open() {
+        isOpen = true
+        let parked = continuations
+        continuations.removeAll()
+        for continuation in parked { continuation.resume() }
+    }
+}
+
 /// Counts calls from concurrent closures.
 actor CallCounter {
     private(set) var count = 0

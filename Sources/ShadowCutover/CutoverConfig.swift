@@ -43,7 +43,8 @@ public struct DivergenceBudget: Sendable, Hashable, Codable {
     /// Highest acceptable candidate failures / all samples, in 0...1. A failure is a
     /// candidate that threw while serving on an input legacy then handled, or a shadow
     /// candidate that timed out, read an unrecorded key, or exceeded its write budget.
-    /// An input both sides reject counts as a match.
+    /// An input both sides reject counts as a match. In `candidateOnly`, where there is
+    /// no fallback, every non-cancellation error counts.
     public var maxCandidateFailureRate: Double
     /// Minimum time in a stage before promoting out of it, in seconds (0...30 days).
     public var minimumDwellSeconds: Double

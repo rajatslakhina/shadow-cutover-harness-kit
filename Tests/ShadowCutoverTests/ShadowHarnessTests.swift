@@ -222,6 +222,118 @@ final class ShadowHarnessTests: XCTestCase {
         XCTAssertEqual(stats.total, 0)
     }
 
+    func testWaitForShadowsReturnsOnlyAfterEvidenceHasLanded() async throws {
+        let reporter = FingerprintReporter()
+        let harness = try makeHarness(config: testConfig(maxStage: .shadow), candidate: buggyCandidate, reporter: reporter)
+        for round in 1...50 {
+            _ = try await harness.execute(1, subject: "u", live: MemoryStore(base))
+            await harness.waitForShadows()
+            let top = await reporter.top(1)
+            XCTAssertEqual(top.first?.count, round, "round \(round): ingest must land before waitForShadows returns")
+            let stats = await harness.controller.stats
+            XCTAssertEqual(stats.divergences, min(round, 100))
+        }
+    }
+
+    func testEveryServingPathReturnsItsSlot() async throws {
+        let budget = ShadowBudget(timeout: .seconds(2), maxConcurrentShadows: 1)
+        let failing: ShadowHarness<Int, Doubled>.Implementation = { _, _ in throw TestError.boom }
+
+        // Both sides reject, at primary: the error is thrown.
+        let rejecting = try makeHarness(initialStage: .primaryWithFallback, budget: budget)
+        _ = try? await rejecting.execute(-1, subject: "u", live: MemoryStore(base))
+        // Candidate throws, legacy serves.
+        let fallback = try makeHarness(initialStage: .primaryWithFallback, candidate: failing, budget: budget)
+        _ = try await fallback.execute(1, subject: "u", live: MemoryStore(base))
+        // The live store fails the commit.
+        let commit = try makeHarness(initialStage: .primaryWithFallback, budget: budget)
+        _ = try? await commit.execute(1, subject: "u", live: FailingWrites())
+        // Legacy throws in shadow (a shadow is still scheduled, then finishes).
+        let legacyThrows = try makeHarness(config: testConfig(maxStage: .shadow), budget: budget)
+        _ = try? await legacyThrows.execute(-1, subject: "u", live: MemoryStore(base))
+
+        for harness in [rejecting, fallback, commit, legacyThrows] {
+            await harness.waitForShadows()
+            let held = await harness.admittedInFlight
+            XCTAssertEqual(held, 0, "a finished request must not keep its slot")
+            // ...so the next request is admitted, not saturated.
+            let next = try await harness.execute(2, subject: "u", live: MemoryStore(base))
+            if case .skipped(.saturated) = next.shadow { XCTFail("slot leaked") }
+            await harness.waitForShadows()
+        }
+    }
+
+    func testCancelledRequestReturnsItsSlot() async throws {
+        let gate = Gate()
+        let parked: ShadowHarness<Int, Doubled>.Implementation = { input, effects in
+            await gate.wait()
+            try Task.checkCancellation()
+            return try await legacyImpl(input, effects)
+        }
+        let harness = try makeHarness(
+            config: testConfig(maxStage: .shadow),
+            legacy: parked,
+            budget: ShadowBudget(timeout: .seconds(2), maxConcurrentShadows: 1)
+        )
+        let base = self.base
+        let request = Task { try await harness.execute(1, subject: "u", live: MemoryStore(base)) }
+        while await gate.waiting == 0 { await Task.yield() }
+        request.cancel()
+        await gate.open()
+        _ = await request.result
+        let held = await harness.admittedInFlight
+        XCTAssertEqual(held, 0)
+    }
+
+    func testAReservedSlotCountsTowardsTheCapWhileTheRequestIsServing() async throws {
+        let gate = Gate()
+        let parked: ShadowHarness<Int, Doubled>.Implementation = { input, effects in
+            if input == 1 { await gate.wait() }
+            return try await legacyImpl(input, effects)
+        }
+        let harness = try makeHarness(
+            config: testConfig(maxStage: .shadow),
+            legacy: parked,
+            budget: ShadowBudget(timeout: .seconds(2), maxConcurrentShadows: 1)
+        )
+        let base = self.base
+        let first = Task { try await harness.execute(1, subject: "u", live: MemoryStore(base)) }
+        while await gate.waiting == 0 { await Task.yield() }
+        // Request 1 is still serving: no shadow is running yet, but its slot is reserved.
+        let second = try await harness.execute(2, subject: "u", live: MemoryStore(base))
+        guard case .skipped(.saturated) = second.shadow else { return XCTFail("expected saturated") }
+        await gate.open()
+        let served = try await first.value
+        guard case .scheduled = served.shadow else { return XCTFail("the first request kept its slot for its shadow") }
+        await harness.waitForShadows()
+        let skipped = await harness.counters.skipped[.saturated]
+        XCTAssertEqual(skipped, 1)
+    }
+
+    func testCandidateOnlyTakesNoSlot() async throws {
+        let gate = Gate()
+        let parked: ShadowHarness<Int, Doubled>.Implementation = { input, effects in
+            if input == 1 { await gate.wait() }
+            return try await legacyImpl(input, effects)
+        }
+        let harness = try makeHarness(
+            config: testConfig(maxStage: .candidateOnly),
+            initialStage: .candidateOnly,
+            candidate: parked,
+            budget: ShadowBudget(timeout: .seconds(2), maxConcurrentShadows: 1)
+        )
+        let base = self.base
+        let first = Task { try await harness.execute(1, subject: "u", live: MemoryStore(base)) }
+        while await gate.waiting == 0 { await Task.yield() }
+        _ = try await harness.execute(2, subject: "u", live: MemoryStore(base))
+        let stats = await harness.controller.stats
+        XCTAssertEqual(stats.matches, 1, "request 2 counted even while request 1 is serving")
+        await gate.open()
+        _ = try await first.value
+        let saturated = await harness.counters.skipped[.saturated]
+        XCTAssertNil(saturated)
+    }
+
     func testShadowTimeoutIsClampedToASaneRange() {
         XCTAssertEqual(ShadowBudget(timeout: .zero).timeout, .milliseconds(1))
         XCTAssertEqual(ShadowBudget(timeout: .seconds(-5)).timeout, .milliseconds(1))
