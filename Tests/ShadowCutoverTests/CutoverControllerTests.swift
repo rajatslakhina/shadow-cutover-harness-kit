@@ -211,5 +211,7 @@ final class CutoverControllerTests: XCTestCase {
         }
         let transitions = await c.transitions
         XCTAssertEqual(transitions.count, CutoverController.transitionLogCapacity)
+        let total = await c.transitionCount
+        XCTAssertEqual(total, 80, "the running count keeps going after the log is full")
     }
 }

@@ -195,12 +195,13 @@ public final class CutoverLab {
         regressionCases = await corpus.all().count
         unknownCurrencyRequests = traffic.unknownCurrencyOrders
         let transitions = await controller.transitions
-        if transitions.count > seenTransitions {
-            for transition in transitions.dropFirst(seenTransitions) {
-                log("\(revision.rawValue): \(transition.from) → \(transition.to) (\(Self.describe(transition)))")
-            }
+        let total = await controller.transitionCount
+        // Diff on the controller's running count, not the (capped) log's length.
+        let fresh = min(max(total - seenTransitions, 0), transitions.count)
+        for transition in transitions.suffix(fresh) {
+            log("\(revision.rawValue): \(transition.from) → \(transition.to) (\(Self.describe(transition)))")
         }
-        seenTransitions = transitions.count
+        seenTransitions = total
     }
 
     private func log(_ text: String) {

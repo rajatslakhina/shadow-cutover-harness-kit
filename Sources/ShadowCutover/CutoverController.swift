@@ -231,6 +231,9 @@ public actor CutoverController {
     public var currentConfig: CutoverConfig { config }
     public var stats: WindowStats { window.stats }
     public var transitions: [Transition] { log }
+    /// Transitions since creation; unlike `transitions.count`, it keeps growing after the
+    /// log is full, so a viewer can tell how many entries are new.
+    public private(set) var transitionCount = 0
 
     /// Records one sample and immediately evaluates promotion/rollback.
     @discardableResult
@@ -309,6 +312,7 @@ public actor CutoverController {
 
     private func transition(to newStage: CutoverStage, reason: TransitionReason) {
         log.append(Transition(from: stage, to: newStage, reason: reason, evidence: window.stats))
+        transitionCount &+= 1
         if log.count > Self.transitionLogCapacity {
             log.removeFirst(log.count - Self.transitionLogCapacity)
         }

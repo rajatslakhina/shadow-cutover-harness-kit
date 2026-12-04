@@ -149,6 +149,15 @@ final class ReporterAndCorpusTests: XCTestCase {
         XCTAssertTrue(third.isEmpty)
     }
 
+    func testAFingerprintEvictedAndSeenAgainBeforeADrainIsQueuedOnce() async {
+        let reporter = FingerprintReporter(capacity: 1, maxPending: 10)
+        await reporter.ingest(fp("a"))
+        await reporter.ingest(fp("b")) // evicts a from tracking; a is still pending
+        await reporter.ingest(fp("a")) // back before the drain
+        let batch = await reporter.drainPending()
+        XCTAssertEqual(batch.map(\.signature), [["valueMismatch@a"], ["valueMismatch@b"]])
+    }
+
     func testCorpusKeepsOneCasePerFingerprintUpToCapacity() async {
         let corpus = RegressionCorpus(capacity: 2)
         func regression(_ id: UInt64) -> RegressionCase {

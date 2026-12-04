@@ -2,11 +2,13 @@ import Foundation
 
 /// Limits on what a shadow run may cost. None of them can affect the request being
 /// served: they bound only the comparison work.
+///
+/// The fields are immutable, so the clamping `init` applies is the only way to set them.
 public struct ShadowBudget: Sendable {
     /// Wall-clock limit for the shadow side, clamped to `timeoutRange` by `init`. A
     /// candidate shadow that exceeds it is a candidate failure; a legacy shadow that
     /// exceeds it is skipped.
-    public var timeout: Duration
+    public let timeout: Duration
     /// 1 ms to 60 s. A zero or negative timeout would fail every candidate shadow; a
     /// huge one could overflow the sleep deadline.
     public static let timeoutRange: ClosedRange<Duration> = .milliseconds(1) ... .seconds(60)
@@ -15,16 +17,16 @@ public struct ShadowBudget: Sendable {
     /// Past this, new requests are not admitted (`.saturated`): they are served but
     /// produce no evidence, rather than queueing work behind the user. `candidateOnly`
     /// has no shadow and takes no slot.
-    public var maxConcurrentShadows: Int
+    public let maxConcurrentShadows: Int
     /// Writes a shadow run may capture before it is stopped.
-    public var maxShadowWrites: Int
+    public let maxShadowWrites: Int
     /// Reads + writes recorded on the serving side; past this the request is still
     /// served but not compared (`.recordingOverflow`).
-    public var maxRecordedEvents: Int
+    public let maxRecordedEvents: Int
     /// Divergences kept per comparison; the fingerprint is marked truncated past this.
-    public var maxDivergencesPerComparison: Int
+    public let maxDivergencesPerComparison: Int
     /// Priority of the detached shadow task.
-    public var priority: TaskPriority
+    public let priority: TaskPriority
 
     public init(
         timeout: Duration = .milliseconds(250),
@@ -52,7 +54,6 @@ public enum SkipReason: String, Sendable, Hashable, CaseIterable {
     case candidateFellBack
     case encodingFailed
     case legacyShadowFailed
-    case cancelled
 }
 
 public enum ComparisonOutcome: Sendable, Hashable {
@@ -461,8 +462,11 @@ public actor ShadowHarness<Input: Sendable, Output: Encodable & Sendable> {
         return .skipped(reason)
     }
 
+    /// True only when the *caller's* task was cancelled. A `CancellationError` an
+    /// implementation throws on its own (say, after cancelling its own task group) is an
+    /// ordinary failure: it falls back to legacy and counts against the candidate.
     static func isCancellation(_ error: any Error) -> Bool {
-        error is CancellationError
+        error is CancellationError && Task.isCancelled
     }
 }
 
@@ -503,9 +507,9 @@ struct ShadowJob<Input: Sendable, Output: Encodable & Sendable>: Sendable {
             case .writeBudgetExceeded?: return failure(.writeBudgetExceeded)
             case .replayedReadFailure?, nil: break
             }
-            if error is CancellationError {
-                return ShadowJobResult(outcome: .skipped(.cancelled), regression: nil)
-            }
+            // Nobody cancels the detached shadow task (the deadline wins first), so any
+            // other error, a `CancellationError` included, came from the implementation
+            // and is compared like any thrown error.
             shadowObserved = .failed
         }
 

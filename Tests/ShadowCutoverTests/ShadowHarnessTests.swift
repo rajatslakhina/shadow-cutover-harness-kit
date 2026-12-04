@@ -236,6 +236,10 @@ final class ShadowHarnessTests: XCTestCase {
             await harness.waitForShadows()
             await returned.set()
         }
+        // The invariant itself: the parked shadow still holds its slot...
+        let inFlight = await harness.shadowsInFlight
+        XCTAssertEqual(inFlight, 1)
+        // ...so a waiter that has had time to run is still blocked.
         try await Task.sleep(for: .milliseconds(100))
         let early = await returned.isSet
         XCTAssertFalse(early, "waitForShadows must not return while the fingerprint is unreported")
@@ -355,6 +359,21 @@ final class ShadowHarnessTests: XCTestCase {
         _ = try await first.value
         let saturated = await harness.counters.skipped[.saturated]
         XCTAssertNil(saturated)
+    }
+
+    func testACandidateThrowingCancellationErrorItselfFallsBackAndCounts() async throws {
+        let selfCancelling: ShadowHarness<Int, Doubled>.Implementation = { _, _ in throw CancellationError() }
+        let serving = try makeHarness(initialStage: .primaryWithFallback, candidate: selfCancelling)
+        let served = try await serving.execute(3, subject: "u", live: MemoryStore(base))
+        XCTAssertTrue(served.fellBack, "the caller was not cancelled, so legacy must serve")
+        XCTAssertEqual(served.value.value, 6)
+        let stats = await serving.controller.stats
+        XCTAssertEqual(stats.candidateFailures, 1)
+
+        let shadowed = try makeHarness(config: testConfig(maxStage: .shadow), candidate: selfCancelling)
+        let result = try await shadowed.execute(3, subject: "u", live: MemoryStore(base))
+        guard case .diverged(let fp) = await result.shadow.outcome else { return XCTFail("expected a divergence, not a skip") }
+        XCTAssertTrue(fp.signature.contains("valueMismatch@outcome"))
     }
 
     func testShadowTimeoutIsClampedToASaneRange() {

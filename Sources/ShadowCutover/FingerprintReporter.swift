@@ -19,6 +19,7 @@ public actor FingerprintReporter {
     public nonisolated let maxPending: Int
     private var entries: [UInt64: (fingerprint: DivergenceFingerprint, count: Int, lastSeen: UInt64, queued: Bool)] = [:]
     private var pending: [DivergenceFingerprint] = []
+    private var pendingIDs: Set<UInt64> = []
     private var tick: UInt64 = 0
     public private(set) var droppedPending = 0
 
@@ -35,9 +36,13 @@ public actor FingerprintReporter {
         let count = existing.map { $0.count < Int.max ? $0.count + 1 : Int.max } ?? 1
         var queued = existing?.queued ?? false
         var queuedNow = false
-        if !queued {
+        if pendingIDs.contains(fingerprint.id) {
+            // Evicted from tracking and back before a drain: already queued.
+            queued = true
+        } else if !queued {
             if pending.count < maxPending {
                 pending.append(fingerprint)
+                pendingIDs.insert(fingerprint.id)
                 queued = true
                 queuedNow = true
             } else {
@@ -56,6 +61,7 @@ public actor FingerprintReporter {
     public func drainPending() -> [DivergenceFingerprint] {
         let batch = pending
         pending.removeAll()
+        pendingIDs.removeAll()
         let waiting = entries
             .filter { !$0.value.queued }
             .sorted { $0.value.lastSeen > $1.value.lastSeen }
@@ -63,6 +69,7 @@ public actor FingerprintReporter {
         for (id, entry) in waiting {
             entries[id] = (entry.fingerprint, entry.count, entry.lastSeen, true)
             pending.append(entry.fingerprint)
+            pendingIDs.insert(id)
         }
         return batch
     }
