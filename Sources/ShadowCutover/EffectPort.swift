@@ -19,14 +19,28 @@ public protocol EffectPort: Sendable {
     func write(_ key: String, _ value: Data) async throws
 }
 
-/// A read observed on the serving side, replayed into the shadow side.
+/// A read observed on the serving side, replayed into the shadow side. A read that
+/// threw is recorded too (`threw == true`), and replays as a thrown
+/// `ShadowError.replayedReadFailure`, so a shadow that handles the error the way the
+/// serving side did is not mistaken for one that read an unrecorded key.
 public struct RecordedRead: Sendable, Hashable, Codable {
     public let key: String
     public let value: Data?
+    public let threw: Bool
 
-    public init(key: String, value: Data?) {
+    public init(key: String, value: Data?, threw: Bool = false) {
         self.key = key
         self.value = value
+        self.threw = threw
+    }
+
+    private enum CodingKeys: String, CodingKey { case key, value, threw }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        key = try container.decode(String.self, forKey: .key)
+        value = try container.decodeIfPresent(Data.self, forKey: .value)
+        threw = try container.decodeIfPresent(Bool.self, forKey: .threw) ?? false
     }
 }
 
@@ -57,6 +71,10 @@ public enum ShadowError: Error, Sendable, Equatable {
     case unrecordedRead
     /// The shadow side wrote more than `ShadowBudget.maxShadowWrites` times.
     case writeBudgetExceeded
+    /// Replay of a read that threw on the serving side. An implementation may catch it,
+    /// as the serving side may have; if it escapes, the run counts as a plain failure
+    /// (compared like any thrown error), not as a harness failure.
+    case replayedReadFailure
 }
 
 /// Serving-side port for the legacy path: forwards to the live port, records what
@@ -75,7 +93,13 @@ public actor RecordingPort: EffectPort {
     }
 
     public func read(_ key: String) async throws -> Data? {
-        let value = try await base.read(key)
+        let value: Data?
+        do {
+            value = try await base.read(key)
+        } catch {
+            record { reads.append(RecordedRead(key: key, value: nil, threw: true)) }
+            throw error
+        }
         // Recorded after the await: actor re-entrancy may interleave two reads from a
         // candidate that reads concurrently, so the log is in completion order. Replay is
         // keyed per key, so cross-key order does not matter.
@@ -126,13 +150,23 @@ public actor StagingPort: EffectPort {
         if let own = buffered.last(where: { $0.key == key }) {
             return own.value
         }
-        let value = try await base.read(key)
+        let value: Data?
+        do {
+            value = try await base.read(key)
+        } catch {
+            append(RecordedRead(key: key, value: nil, threw: true))
+            throw error
+        }
+        append(RecordedRead(key: key, value: value))
+        return value
+    }
+
+    private func append(_ read: RecordedRead) {
         if reads.count + buffered.count < maxEvents {
-            reads.append(RecordedRead(key: key, value: value))
+            reads.append(read)
         } else {
             overflowed = true
         }
-        return value
     }
 
     public func write(_ key: String, _ value: Data) async throws {
@@ -164,15 +198,15 @@ public actor StagingPort: EffectPort {
 /// same key get the last recorded value (a candidate that reads a key twice where legacy
 /// read it once is a caching difference, not a behaviour difference).
 public actor ReplayPort: EffectPort {
-    private var queues: [String: [Data?]]
+    private var queues: [String: [RecordedRead]]
     private var cursors: [String: Int] = [:]
     private let maxWrites: Int
     private var writes: [EffectWrite] = []
 
     public init(reads: [RecordedRead], maxWrites: Int) {
-        var queues: [String: [Data?]] = [:]
+        var queues: [String: [RecordedRead]] = [:]
         for read in reads {
-            queues[read.key, default: []].append(read.value)
+            queues[read.key, default: []].append(read)
         }
         self.queues = queues
         self.maxWrites = max(0, maxWrites)
@@ -188,9 +222,15 @@ public actor ReplayPort: EffectPort {
             throw ShadowError.unrecordedRead
         }
         let cursor = cursors[key, default: 0]
-        guard cursor < queue.count else { return last }
-        cursors[key] = cursor + 1
-        return queue[cursor]
+        let read: RecordedRead
+        if cursor < queue.count {
+            cursors[key] = cursor + 1
+            read = queue[cursor]
+        } else {
+            read = last
+        }
+        if read.threw { throw ShadowError.replayedReadFailure }
+        return read.value
     }
 
     public func write(_ key: String, _ value: Data) async throws {

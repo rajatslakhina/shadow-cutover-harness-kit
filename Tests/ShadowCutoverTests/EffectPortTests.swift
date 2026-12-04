@@ -24,6 +24,21 @@ final class EffectPortTests: XCTestCase {
         }
     }
 
+    func testReplayRethrowsARecordedReadFailure() async {
+        let replay = ReplayPort(reads: [RecordedRead(key: "k", value: nil, threw: true)], maxWrites: 0)
+        do {
+            _ = try await replay.read("k")
+            XCTFail("expected replayedReadFailure")
+        } catch {
+            XCTAssertEqual(error as? ShadowError, .replayedReadFailure)
+        }
+    }
+
+    func testRecordedReadsWithoutTheThrewFieldStillDecode() throws {
+        let old = try JSONDecoder().decode(RecordedRead.self, from: bytes(#"{"key":"k","value":"MQ=="}"#))
+        XCTAssertEqual(old, RecordedRead(key: "k", value: bytes("1")))
+    }
+
     func testReplayRecordsANilReadAsAValue() async throws {
         let replay = ReplayPort(reads: [RecordedRead(key: "missing", value: nil)], maxWrites: 0)
         let value = try await replay.read("missing")

@@ -105,6 +105,8 @@ public struct Transition: Sendable, Hashable {
     public let from: CutoverStage
     public let to: CutoverStage
     public let reason: TransitionReason
+    /// The window as it stood when the decision was made (the window is then reset).
+    public let evidence: WindowStats
 }
 
 public enum HoldReason: String, Sendable, Hashable {
@@ -302,7 +304,7 @@ public actor CutoverController {
     }
 
     private func transition(to newStage: CutoverStage, reason: TransitionReason) {
-        log.append(Transition(from: stage, to: newStage, reason: reason))
+        log.append(Transition(from: stage, to: newStage, reason: reason, evidence: window.stats))
         if log.count > Self.transitionLogCapacity {
             log.removeFirst(log.count - Self.transitionLogCapacity)
         }

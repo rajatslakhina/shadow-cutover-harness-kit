@@ -129,6 +129,99 @@ final class ShadowHarnessTests: XCTestCase {
         XCTAssertEqual(stats.total, 0, "a comparison from the canary epoch must not count in shadow")
     }
 
+    func testSamplingDoesNotInflateTheServingFailureRate() async throws {
+        // The candidate fails on 1 input in 400 (0.25%), the budget is 2%, and only 10%
+        // of requests are sampled. If serving failures were recorded on every request
+        // while successes were sampled, the measured rate would be ~2.4% and roll back.
+        let rare: ShadowHarness<Int, Doubled>.Implementation = { input, effects in
+            if input % 400 == 0 { throw TestError.boom }
+            return try await legacyImpl(input, effects)
+        }
+        let harness = try makeHarness(
+            config: testConfig(samplingRate: 0.1, minComparisons: 50, minRollbackEvidence: 20, maxCandidateFailureRate: 0.02),
+            initialStage: .primaryWithFallback,
+            candidate: rare
+        )
+        for input in 1...4_000 {
+            _ = try await harness.execute(input, subject: "u", live: MemoryStore(base))
+            await harness.waitForShadows()
+        }
+        let stage = await harness.controller.currentStage
+        XCTAssertEqual(stage, .primaryWithFallback)
+        let counters = await harness.counters
+        XCTAssertEqual(counters.fallbacks, 10, "every failure still falls back")
+        XCTAssertLessThan(counters.servingFailures, 10, "but only admitted ones are evidence")
+    }
+
+    func testCandidateOnlyFeedsSuccessesTooSoARareFailureIsNotAHundredPercent() async throws {
+        let rare: ShadowHarness<Int, Doubled>.Implementation = { input, effects in
+            if input % 100 == 0 { throw TestError.boom }
+            return try await legacyImpl(input, effects)
+        }
+        let harness = try makeHarness(
+            config: testConfig(minComparisons: 50, minRollbackEvidence: 20, maxCandidateFailureRate: 0.05, maxStage: .candidateOnly),
+            initialStage: .candidateOnly,
+            candidate: rare
+        )
+        for input in 1...300 {
+            _ = try? await harness.execute(input, subject: "u", live: MemoryStore(base))
+        }
+        let stage = await harness.controller.currentStage
+        XCTAssertEqual(stage, .candidateOnly, "1% failures against a 5% budget")
+        let stats = await harness.controller.stats
+        XCTAssertGreaterThan(stats.matches, 0)
+    }
+
+    func testAReadThatThrewOnTheServingSideReplaysAsTheSameFailure() async throws {
+        struct Flaky: EffectPort {
+            func read(_ key: String) async throws -> Data? {
+                if key == "cache" { throw TestError.boom }
+                return bytes("2")
+            }
+            func write(_ key: String, _ value: Data) async throws {}
+        }
+        // Both sides try the cache, swallow its error, then read the base value.
+        let tolerant: ShadowHarness<Int, Doubled>.Implementation = { input, effects in
+            _ = try? await effects.read("cache")
+            return try await legacyImpl(input, effects)
+        }
+        let harness = try makeHarness(config: testConfig(maxStage: .shadow), legacy: tolerant, candidate: tolerant)
+        let served = try await harness.execute(3, subject: "u", live: Flaky())
+        let outcome = await served.shadow.outcome
+        XCTAssertEqual(outcome, .match, "not an unrecordedRead failure")
+    }
+
+    func testACandidateOutputThatCannotBeEncodedIsACandidateFailure() async throws {
+        struct Reading: Encodable, Sendable { let value: Double }
+        let controller = try CutoverController(feature: "f", candidateRevision: "r", config: testConfig(maxStage: .shadow), windowCapacity: 100)
+        let harness = ShadowHarness<Int, Reading>(
+            controller: controller,
+            legacy: { _, _ in Reading(value: 1) },
+            candidate: { _, _ in Reading(value: .nan) },
+            budget: ShadowBudget(timeout: .seconds(2)),
+            samplingSeed: 1
+        )
+        let served = try await harness.execute(1, subject: "u", live: MemoryStore())
+        guard case .shadowFailed(let fp) = await served.shadow.outcome else { return XCTFail("expected a candidate failure") }
+        XCTAssertEqual(fp.signature, ["shadowFailed@encodingFailed"])
+        let stats = await controller.stats
+        XCTAssertEqual(stats.candidateFailures, 1)
+    }
+
+    func testAtPrimaryALegacyShadowNeedingAnExtraReadIsSkippedNotCounted() async throws {
+        // The disclosed limit: legacy reads "audit", which the serving candidate never read.
+        let auditingLegacy: ShadowHarness<Int, Doubled>.Implementation = { input, effects in
+            _ = try await effects.read("audit")
+            return try await legacyImpl(input, effects)
+        }
+        let harness = try makeHarness(initialStage: .primaryWithFallback, legacy: auditingLegacy)
+        let served = try await harness.execute(2, subject: "u", live: MemoryStore(base))
+        let outcome = await served.shadow.outcome
+        XCTAssertEqual(outcome, .skipped(.legacyShadowFailed))
+        let stats = await harness.controller.stats
+        XCTAssertEqual(stats.total, 0)
+    }
+
     func testShadowTimeoutIsClampedToASaneRange() {
         XCTAssertEqual(ShadowBudget(timeout: .zero).timeout, .milliseconds(1))
         XCTAssertEqual(ShadowBudget(timeout: .seconds(-5)).timeout, .milliseconds(1))
@@ -256,6 +349,7 @@ final class ShadowHarnessTests: XCTestCase {
         request.cancel()
         let result = await request.result
         XCTAssertThrowsError(try result.get()) { XCTAssertTrue($0 is CancellationError) }
+        await harness.waitForShadows() // a wrongly scheduled shadow would land here
         let stats = await harness.controller.stats
         XCTAssertEqual(stats.total, 0)
         let inFlight = await harness.shadowsInFlight

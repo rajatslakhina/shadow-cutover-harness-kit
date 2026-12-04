@@ -135,6 +135,16 @@ final class NormalizerDifferTests: XCTestCase {
         let candidate = normalizer.normalize(nest(5_000, leaf: 2))
         let result = Differ(maxDepth: 50).diff(legacy: legacy, candidate: candidate, normalizer: normalizer)
         XCTAssertEqual(result.divergences.map(\.kind), [.depthExceeded])
+        // Identical deep trees are "not compared", never silently "equal".
+        let same = Differ(maxDepth: 50).diff(legacy: legacy, candidate: legacy, normalizer: normalizer)
+        XCTAssertFalse(same.isMatch)
+    }
+
+    func testBoundedEqualityGivesUpBelowItsDepth() {
+        let deep = CanonicalValue.array([.array([.array([.integer(1)])])])
+        XCTAssertTrue(Differ.boundedEqual(deep, deep, remainingDepth: 3))
+        XCTAssertFalse(Differ.boundedEqual(deep, deep, remainingDepth: 2))
+        XCTAssertFalse(Differ.boundedEqual(.object(["a": .integer(1)]), .object(["b": .integer(1)]), remainingDepth: 5))
     }
 
     func testWildcardMatchesIndicesAndKeysButNotDepth() {

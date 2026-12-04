@@ -30,10 +30,12 @@ final class LabScenarioTests: XCTestCase {
         XCTAssertEqual(lab.stage, .shadow)
         XCTAssertNil(lab.configurationNote)
         XCTAssertGreaterThan(lab.stats.divergences, 0)
-        XCTAssertGreaterThan(lab.stats.divergenceRate, lab.budget.maxDivergenceRate)
+        // The READMEs say "about a third".
+        XCTAssertTrue((0.25...0.45).contains(lab.stats.divergenceRate), "\(lab.stats.divergenceRate)")
         let signatures = Set(lab.fingerprints.flatMap(\.fingerprint.signature))
-        XCTAssertTrue(signatures.contains("valueMismatch@output.lineCount"))
-        XCTAssertTrue(signatures.contains("valueMismatch@output.totalMinor"))
+        for path in ["output.lineCount", "output.totalMinor", "writes.*.value.lineCount", "writes.*.value.totalMinor"] {
+            XCTAssertTrue(signatures.contains("valueMismatch@\(path)"), path)
+        }
         // The normaliser absorbed the three harmless differences.
         XCTAssertFalse(signatures.contains { $0.contains("tags") || $0.contains("receiptID") || $0.contains("parsedAt") })
     }

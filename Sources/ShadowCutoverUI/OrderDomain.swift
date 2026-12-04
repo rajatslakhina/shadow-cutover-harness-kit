@@ -102,7 +102,7 @@ enum LegacyOrderParser {
     }
 }
 
-/// The agent-written replacement, by revision.
+/// The simulated agent rewrite (hand-written for the demo), by revision.
 enum CandidateRevision: String, CaseIterable, Sendable {
     /// Drops zero-quantity lines from `lineCount` and rounds halves to even.
     case v1

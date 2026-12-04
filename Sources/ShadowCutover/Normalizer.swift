@@ -76,7 +76,8 @@ public struct Normalizer: Sendable {
                 out.append(normalize(item, path: &path))
             }
             if isUnordered(path) {
-                out.sort { $0.canonicalString < $1.canonicalString }
+                // Serialise each element once, not once per comparison.
+                out = out.map { ($0.canonicalString, $0) }.sorted { $0.0 < $1.0 }.map(\.1)
             }
             return .array(out)
         case .null, .bool, .integer, .number, .string:

@@ -48,11 +48,14 @@ public struct RedactionPolicy: Sendable, Hashable {
     }
 }
 
-/// Why a shadow run produced no comparison of its own (it counts as a candidate failure).
+/// Why a comparison could not be made because of the candidate (it counts as a
+/// candidate failure).
 public enum ShadowFailure: String, Sendable, Hashable, Codable {
     case timedOut
     case unrecordedRead
     case writeBudgetExceeded
+    /// The candidate's output could not be encoded (e.g. a non-finite Double).
+    case encodingFailed
 }
 
 /// The only thing about a divergence that leaves the device.

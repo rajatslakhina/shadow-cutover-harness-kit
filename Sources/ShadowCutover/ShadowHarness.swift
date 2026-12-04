@@ -10,8 +10,9 @@ public struct ShadowBudget: Sendable {
     /// 1 ms to 60 s. A zero or negative timeout would fail every candidate shadow; a
     /// huge one could overflow the sleep deadline.
     public static let timeoutRange: ClosedRange<Duration> = .milliseconds(1) ... .seconds(60)
-    /// Shadows allowed in flight at once. Past this, new requests skip comparison
-    /// (`.saturated`) rather than queueing work behind the user.
+    /// Admitted requests (reserved or running shadows) allowed at once. Past this, new
+    /// requests are not admitted (`.saturated`): they are served but produce no evidence,
+    /// rather than queueing work behind the user.
     public var maxConcurrentShadows: Int
     /// Writes a shadow run may capture before it is stopped.
     public var maxShadowWrites: Int
@@ -55,8 +56,9 @@ public enum SkipReason: String, Sendable, Hashable, CaseIterable {
 public enum ComparisonOutcome: Sendable, Hashable {
     case match
     case diverged(DivergenceFingerprint)
-    /// The candidate, running as the shadow, timed out, read a key legacy never read,
-    /// or exceeded its write budget. Counts as a candidate failure.
+    /// The candidate failed in a way that leaves nothing to compare: as the shadow it
+    /// timed out, read a key legacy never read or exceeded its write budget; on either
+    /// side its output could not be encoded. Counts as a candidate failure.
     case shadowFailed(DivergenceFingerprint)
     case skipped(SkipReason)
 }
@@ -95,6 +97,8 @@ public struct HarnessCounters: Sendable, Hashable {
     public internal(set) var matches = 0
     public internal(set) var divergences = 0
     public internal(set) var shadowFailures = 0
+    /// Admitted requests where the candidate threw while serving and legacy handled it.
+    public internal(set) var servingFailures = 0
     public internal(set) var skipped: [SkipReason: Int] = [:]
 
     public init() {}
@@ -139,6 +143,7 @@ public actor ShadowHarness<Input: Sendable, Output: Encodable & Sendable> {
     private let capture: RegressionCapture<Input>?
     private var sampler: SplitMix64
     private var inFlight: [UInt64: Task<ComparisonOutcome, Never>] = [:]
+    private var reserved: Set<UInt64> = []
     private var nextShadowID: UInt64 = 0
     private var tally = HarnessCounters()
 
@@ -179,28 +184,18 @@ public actor ShadowHarness<Input: Sendable, Output: Encodable & Sendable> {
         // One snapshot per request: actor re-entrancy means the stage may change while
         // this request awaits, and every decision below must use the same routing.
         let snapshot = await controller.snapshot()
-        let bucket = StableBucket.bucket(subject: subject, salt: controller.feature)
-        switch snapshot.stage {
-        case .shadow:
-            return try await legacyServes(input, live: live, snapshot: snapshot)
-        case .canary:
-            if StableBucket.isInside(bucket: bucket, percent: snapshot.canaryPercent) {
-                return try await candidateServes(input, live: live, snapshot: snapshot)
-            }
-            return try await legacyServes(input, live: live, snapshot: snapshot)
-        case .primaryWithFallback:
-            return try await candidateServes(input, live: live, snapshot: snapshot)
-        case .candidateOnly:
-            do {
-                let value = try await candidate(input, live)
-                tally.servedByCandidate.saturatingIncrement()
-                return Served(value: value, servedBy: .candidate, fellBack: false, shadow: skip(.noShadowAtStage))
-            } catch {
-                if !Self.isCancellation(error) {
-                    await controller.record(.candidateFailure, epoch: snapshot.epoch)
-                }
-                throw error
-            }
+        // One admission decision per request, made before anything runs. Every sample
+        // the controller sees (success or failure, from the serving side or the
+        // shadow) comes from an admitted request, so the failure rate is not skewed by
+        // sampling or by saturation dropping only the successes.
+        let admission = admit(samplingRate: snapshot.samplingRate)
+        do {
+            let served = try await route(input, subject: subject, live: live, snapshot: snapshot, admission: admission)
+            release(admission)
+            return served
+        } catch {
+            release(admission)
+            throw error
         }
     }
 
@@ -213,9 +208,86 @@ public actor ShadowHarness<Input: Sendable, Output: Encodable & Sendable> {
         }
     }
 
+    // MARK: - Admission
+
+    /// Whether a request may produce evidence, and the shadow slot reserved for it.
+    enum Admission: Sendable {
+        case admitted(UInt64)
+        case skipped(SkipReason)
+    }
+
+    private func admit(samplingRate: Double) -> Admission {
+        guard sampler.nextUnit() < samplingRate else { return .skipped(.notSampled) }
+        // Reserved slots count towards the cap, so an admitted request is guaranteed
+        // a slot for its shadow when the serving side finishes.
+        guard inFlight.count + reserved.count < budget.maxConcurrentShadows else { return .skipped(.saturated) }
+        let id = nextShadowID
+        nextShadowID &+= 1
+        reserved.insert(id)
+        return .admitted(id)
+    }
+
+    /// Returns an unused reservation. Idempotent: a reservation already turned into a
+    /// running shadow is no longer in `reserved`.
+    private func release(_ admission: Admission) {
+        if case .admitted(let id) = admission { reserved.remove(id) }
+    }
+
+    /// Records a serving-side sample, only for admitted requests.
+    private func recordServingSample(_ sample: Sample, admission: Admission, epoch: UInt64) async {
+        guard case .admitted = admission else { return }
+        switch sample {
+        case .match: tally.matches.saturatingIncrement()
+        case .candidateFailure: tally.servingFailures.saturatingIncrement()
+        case .divergence: tally.divergences.saturatingIncrement()
+        }
+        await controller.record(sample, epoch: epoch)
+    }
+
     // MARK: - Serving paths
 
-    private func legacyServes(_ input: Input, live: any EffectPort, snapshot: CutoverSnapshot) async throws -> Served<Output> {
+    private func route(
+        _ input: Input,
+        subject: String,
+        live: any EffectPort,
+        snapshot: CutoverSnapshot,
+        admission: Admission
+    ) async throws -> Served<Output> {
+        let bucket = StableBucket.bucket(subject: subject, salt: controller.feature)
+        switch snapshot.stage {
+        case .shadow:
+            return try await legacyServes(input, live: live, snapshot: snapshot, admission: admission)
+        case .canary:
+            if StableBucket.isInside(bucket: bucket, percent: snapshot.canaryPercent) {
+                return try await candidateServes(input, live: live, snapshot: snapshot, admission: admission)
+            }
+            return try await legacyServes(input, live: live, snapshot: snapshot, admission: admission)
+        case .primaryWithFallback:
+            return try await candidateServes(input, live: live, snapshot: snapshot, admission: admission)
+        case .candidateOnly:
+            // No shadow and no fallback. Admitted requests still feed the window, both
+            // ways: a served request is a match (there is nothing to diverge from), a
+            // thrown one a failure. Recording only failures would make any failure 100%.
+            do {
+                let value = try await candidate(input, live)
+                tally.servedByCandidate.saturatingIncrement()
+                await recordServingSample(.match, admission: admission, epoch: snapshot.epoch)
+                return Served(value: value, servedBy: .candidate, fellBack: false, shadow: skip(.noShadowAtStage))
+            } catch {
+                if !Self.isCancellation(error) {
+                    await recordServingSample(.candidateFailure, admission: admission, epoch: snapshot.epoch)
+                }
+                throw error
+            }
+        }
+    }
+
+    private func legacyServes(
+        _ input: Input,
+        live: any EffectPort,
+        snapshot: CutoverSnapshot,
+        admission: Admission
+    ) async throws -> Served<Output> {
         let recorder = RecordingPort(base: live, maxEvents: budget.maxRecordedEvents)
         let result: Result<Output, any Error>
         do {
@@ -234,14 +306,19 @@ public actor ShadowHarness<Input: Sendable, Output: Encodable & Sendable> {
             observed = .failed
         }
         let log = await recorder.log()
-        let status = scheduleShadow(of: .candidate, input: input, primary: observed, log: log, snapshot: snapshot)
+        let status = scheduleShadow(of: .candidate, input: input, primary: observed, log: log, snapshot: snapshot, admission: admission)
         // A legacy error is rethrown unchanged (behaviour must not change in shadow),
         // but the comparison still runs: error parity is part of equivalence.
         let value = try result.get()
         return Served(value: value, servedBy: .legacy, fellBack: false, shadow: status)
     }
 
-    private func candidateServes(_ input: Input, live: any EffectPort, snapshot: CutoverSnapshot) async throws -> Served<Output> {
+    private func candidateServes(
+        _ input: Input,
+        live: any EffectPort,
+        snapshot: CutoverSnapshot,
+        admission: Admission
+    ) async throws -> Served<Output> {
         let staging = StagingPort(base: live, maxEvents: budget.maxRecordedEvents)
         let value: Output
         do {
@@ -259,12 +336,12 @@ public actor ShadowHarness<Input: Sendable, Output: Encodable & Sendable> {
                 // "both failed" equivalence the shadow comparison uses, so it is evidence
                 // *for* the candidate, not against it. Legacy's error reaches the caller.
                 tally.servedByLegacy.saturatingIncrement()
-                await controller.record(.match, epoch: snapshot.epoch)
+                await recordServingSample(.match, admission: admission, epoch: snapshot.epoch)
                 throw error
             }
             tally.servedByLegacy.saturatingIncrement()
             // Only now is it a candidate failure: legacy handled what the candidate could not.
-            await controller.record(.candidateFailure, epoch: snapshot.epoch)
+            await recordServingSample(.candidateFailure, admission: admission, epoch: snapshot.epoch)
             return Served(value: fallback, servedBy: .legacy, fellBack: true, shadow: skip(.candidateFellBack))
         }
         // A commit failure is the live store failing, not the candidate: it is thrown,
@@ -272,7 +349,7 @@ public actor ShadowHarness<Input: Sendable, Output: Encodable & Sendable> {
         try await staging.commit()
         tally.servedByCandidate.saturatingIncrement()
         let log = await staging.log()
-        let status = scheduleShadow(of: .legacy, input: input, primary: .value(value), log: log, snapshot: snapshot)
+        let status = scheduleShadow(of: .legacy, input: input, primary: .value(value), log: log, snapshot: snapshot, admission: admission)
         return Served(value: value, servedBy: .candidate, fellBack: false, shadow: status)
     }
 
@@ -283,14 +360,20 @@ public actor ShadowHarness<Input: Sendable, Output: Encodable & Sendable> {
         input: Input,
         primary: Observed<Output>,
         log: EffectLog,
-        snapshot: CutoverSnapshot
+        snapshot: CutoverSnapshot,
+        admission: Admission
     ) -> ShadowStatus {
+        let id: UInt64
+        switch admission {
+        case .skipped(let reason):
+            return skip(reason)
+        case .admitted(let reservation):
+            id = reservation
+        }
+        // Turn the reservation into a running shadow (or give it back).
+        reserved.remove(id)
         if log.overflowed { return skip(.recordingOverflow) }
-        guard sampler.nextUnit() < snapshot.samplingRate else { return skip(.notSampled) }
-        guard inFlight.count < budget.maxConcurrentShadows else { return skip(.saturated) }
 
-        let id = nextShadowID
-        nextShadowID &+= 1
         let job = ShadowJob(
             feature: controller.feature,
             candidateRevision: controller.candidateRevision,
@@ -389,11 +472,10 @@ struct ShadowJob<Input: Sendable, Output: Encodable & Sendable>: Sendable {
         case .timedOut:
             return failure(.timedOut)
         case .threw(let error):
-            if let shadowError = error as? ShadowError {
-                switch shadowError {
-                case .unrecordedRead: return failure(.unrecordedRead)
-                case .writeBudgetExceeded: return failure(.writeBudgetExceeded)
-                }
+            switch error as? ShadowError {
+            case .unrecordedRead?: return failure(.unrecordedRead)
+            case .writeBudgetExceeded?: return failure(.writeBudgetExceeded)
+            case .replayedReadFailure?, nil: break
             }
             if error is CancellationError {
                 return ShadowJobResult(outcome: .skipped(.cancelled), regression: nil)
@@ -402,14 +484,16 @@ struct ShadowJob<Input: Sendable, Output: Encodable & Sendable>: Sendable {
         }
 
         let shadowWrites = await replay.capturedWrites()
-        guard
-            let primaryDocument = ObservationDocument.make(primary, writes: log.writes),
-            let shadowDocument = ObservationDocument.make(shadowObserved, writes: shadowWrites)
-        else {
+        let primaryDocument = ObservationDocument.make(primary, writes: log.writes)
+        let shadowDocument = ObservationDocument.make(shadowObserved, writes: shadowWrites)
+        guard let legacyDocument = shadowSide == .candidate ? primaryDocument : shadowDocument else {
+            // Legacy's output cannot be encoded: nothing to compare against.
             return ShadowJobResult(outcome: .skipped(.encodingFailed), regression: nil)
         }
-        let legacyDocument = shadowSide == .candidate ? primaryDocument : shadowDocument
-        let candidateDocument = shadowSide == .candidate ? shadowDocument : primaryDocument
+        guard let candidateDocument = shadowSide == .candidate ? shadowDocument : primaryDocument else {
+            // The candidate produced something legacy did not (e.g. a NaN): its fault.
+            return candidateFailure(.encodingFailed)
+        }
 
         let diff = Differ(maxDivergences: budget.maxDivergencesPerComparison).diff(
             legacy: normalizer.normalize(legacyDocument),
@@ -447,6 +531,10 @@ struct ShadowJob<Input: Sendable, Output: Encodable & Sendable>: Sendable {
             // Legacy failing in the shadow role says nothing about the candidate.
             return ShadowJobResult(outcome: .skipped(.legacyShadowFailed), regression: nil)
         }
+        return candidateFailure(failure)
+    }
+
+    private func candidateFailure(_ failure: ShadowFailure) -> ShadowJobResult {
         let fingerprint = DivergenceFingerprint(
             feature: feature,
             candidateRevision: candidateRevision,

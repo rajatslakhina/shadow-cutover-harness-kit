@@ -88,12 +88,16 @@ public struct Differ: Sendable {
         state: inout State
     ) {
         if state.isFull {
-            // Any further difference only flips `truncated`; equal subtrees cost nothing more.
-            if legacy != candidate { state.truncated = true }
+            // Any further difference only flips `truncated`. The check is depth-bounded
+            // like the rest of the diff; a subtree too deep to check counts as different.
+            if !Self.boundedEqual(legacy, candidate, remainingDepth: maxDepth - path.count) {
+                state.truncated = true
+            }
             return
         }
         if path.count > maxDepth {
-            if legacy != candidate { state.add(Divergence(path: path, kind: .depthExceeded)) }
+            // Not compared, so not claimed equal: deeper subtrees always report this.
+            state.add(Divergence(path: path, kind: .depthExceeded))
             return
         }
         switch (legacy, candidate) {
@@ -159,6 +163,28 @@ public struct Differ: Sendable {
         }
         // `magnitude` is a UInt64, so this is safe even for Int64.min.
         return Double(difference.magnitude) <= tolerance
+    }
+
+    /// Structural equality that gives up (returns false) below `remainingDepth`, so it
+    /// never recurses deeper than the diff itself. Exact: no tolerance is applied here,
+    /// which can only over-report `truncated`, never hide a difference.
+    static func boundedEqual(_ a: CanonicalValue, _ b: CanonicalValue, remainingDepth: Int) -> Bool {
+        guard remainingDepth >= 0 else { return false }
+        switch (a, b) {
+        case (.array(let x), .array(let y)):
+            guard x.count == y.count else { return false }
+            return zip(x, y).allSatisfy { boundedEqual($0, $1, remainingDepth: remainingDepth - 1) }
+        case (.object(let x), .object(let y)):
+            guard x.count == y.count else { return false }
+            return x.allSatisfy { key, value in
+                guard let other = y[key] else { return false }
+                return boundedEqual(value, other, remainingDepth: remainingDepth - 1)
+            }
+        case (.array, _), (.object, _), (_, .array), (_, .object):
+            return false
+        default:
+            return a == b // scalars: no recursion
+        }
     }
 
     private func withinTolerance(_ a: Double, _ b: Double, _ tolerance: Double) -> Bool {

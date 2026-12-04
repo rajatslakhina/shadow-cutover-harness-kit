@@ -74,7 +74,6 @@ public enum RegressionReplayer {
         case stillDiverges([String])
         case shadowFailed(ShadowFailure)
         case inputUndecodable
-        case encodingFailed
     }
 
     public static func replay<Input: Sendable, Output: Encodable & Sendable>(
@@ -99,11 +98,11 @@ public enum RegressionReplayer {
             switch error as? ShadowError {
             case .unrecordedRead?: return .shadowFailed(.unrecordedRead)
             case .writeBudgetExceeded?: return .shadowFailed(.writeBudgetExceeded)
-            case nil: observed = .failed
+            case .replayedReadFailure?, nil: observed = .failed
             }
         }
         guard let actual = ObservationDocument.make(observed, writes: await replay.capturedWrites()) else {
-            return .encodingFailed
+            return .shadowFailed(.encodingFailed)
         }
         let diff = Differ(maxDivergences: budget.maxDivergencesPerComparison).diff(
             legacy: normalizer.normalize(regression.expected),

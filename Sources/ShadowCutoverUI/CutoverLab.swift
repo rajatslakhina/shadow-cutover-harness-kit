@@ -197,7 +197,7 @@ public final class CutoverLab {
         let transitions = await controller.transitions
         if transitions.count > seenTransitions {
             for transition in transitions.dropFirst(seenTransitions) {
-                log("\(revision.rawValue): \(transition.from) → \(transition.to) (\(Self.describe(transition.reason)))")
+                log("\(revision.rawValue): \(transition.from) → \(transition.to) (\(Self.describe(transition)))")
             }
         }
         seenTransitions = transitions.count
@@ -209,11 +209,15 @@ public final class CutoverLab {
         if events.count > 40 { events.removeFirst(events.count - 40) }
     }
 
-    private static func describe(_ reason: TransitionReason) -> String {
-        switch reason {
-        case .promoted: return "evidence within budget"
-        case .divergenceBudgetExceeded: return "divergence budget exceeded"
-        case .failureBudgetExceeded: return "failure budget exceeded"
+    private static func describe(_ transition: Transition) -> String {
+        let e = transition.evidence
+        switch transition.reason {
+        case .promoted:
+            return "evidence within budget: \(e.matches) of \(e.comparisons) comparisons matched"
+        case .divergenceBudgetExceeded:
+            return "divergence budget exceeded: \(e.divergences) of \(e.comparisons) comparisons diverged"
+        case .failureBudgetExceeded:
+            return "failure budget exceeded: \(e.candidateFailures) candidate failures in \(e.total) samples"
         case .killSwitch: return "kill switch"
         case .manualRollback: return "manual rollback"
         }

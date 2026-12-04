@@ -48,7 +48,7 @@ implementation built to break the property it claims.
 | Replay the model's output to the Rust side, so both work from the same input | `ReplayPort` replays the serving side's recorded reads into the shadow |
 | Record where a difference is and how big, not the text | `DivergenceFingerprint`: `kind@path-shape`, no values |
 | Group differences by fingerprint, one row per bug | Stable FNV-1a fingerprint id; `FingerprintReporter` de-duplicates |
-| Agents fix each kind and add a test that fails on the old code | `RegressionCorpus` + `RegressionReplayer` |
+| Agents fix each kind and add a test that fails on the old code | `RegressionCorpus` + `RegressionReplayer`. One difference: the article's agents saw only fingerprints and wrote their own reproductions; capturing real inputs here is an internal-build-only shortcut. |
 | Cut over without taking the service offline | `CutoverController`: shadow → canary → primary with fallback |
 
 ## How it works
@@ -101,6 +101,11 @@ flowchart LR
    kill switch. While serving, a candidate error counts against the candidate only if
    legacy then handles the same input; an input both reject is a match.
 
+   Evidence is unbiased by sampling: each request gets one admission decision up front
+   (sampled, and a shadow slot reserved). Only admitted requests feed the window, whether
+   their evidence comes from the serving side (a fallback, a shared failure, a
+   `candidateOnly` success) or from the shadow comparison.
+
 5. **Divergences become regression tests.** In internal builds, `RegressionCapture`
    stores each new divergence's input, recorded reads and legacy observation.
    `RegressionReplayer` replays a case against a candidate offline. That is the loop to
@@ -142,7 +147,7 @@ try await telemetry.upload(batch)
 Add it to a project:
 
 ```swift
-.package(url: "https://github.com/rajatslakhina/shadow-cutover-harness-kit.git", from: "1.0.2")
+.package(url: "https://github.com/rajatslakhina/shadow-cutover-harness-kit.git", from: "1.0.3")
 ```
 
 ## Design decisions
@@ -162,14 +167,17 @@ Add it to a project:
 
 ## Bounded by construction
 
-- Comparisons in flight per harness: `ShadowBudget.maxConcurrentShadows` (default 2). When it is
-  full, comparison is skipped (`.saturated`), never queued.
+- Admitted requests per harness (reserved or running shadows):
+  `ShadowBudget.maxConcurrentShadows` (default 2). When it is full, requests are served
+  but not admitted (`.saturated`): nothing is queued, and neither successes nor failures
+  from those requests count.
 - Shadow wall-clock: `timeout` (default 250 ms, clamped to 1 ms–60 s). A candidate shadow
   that times out counts as a candidate failure; a legacy shadow that times out is skipped.
 - Shadow writes: `maxShadowWrites` (default 64). Recorded serving-side events:
   `maxRecordedEvents` (default 256); past it the request is served but not compared.
 - Divergences per comparison: 32, then the fingerprint is marked truncated. Normaliser
-  and differ recursion depth: 128.
+  and differ recursion depth: 128; deeper subtrees are reported as `depthExceeded`
+  (not compared), never assumed equal.
 - Evidence window: a fixed ring buffer. Transition log: 32 entries. Fingerprints tracked:
   256 (least recently seen evicted), at most 64 queued for upload. Regression corpus: 50.
 - No trapping arithmetic on inputs: config values are validated (NaN, ranges, a dwell of
@@ -195,7 +203,8 @@ Add it to a project:
   they restart on every launch and do not combine evidence across devices. Pass
   `initialStage` from persisted or remote state; otherwise a long dwell (the default is
   a day) will in practice never elapse inside one app session. Fleet-wide decisions are
-  made by people (or a backend) from uploaded fingerprints and rates, and expressed
+  made by people (or a backend) from uploaded fingerprints and rates (the rates come from
+  `controller.stats` and `harness.counters`, which the app uploads itself), and expressed
   through `maxStage`. The on-device controller only moves within that cap and rolls back
   locally.
 - **At primary, legacy is the shadow, and it can only replay what the candidate read.** If
@@ -213,6 +222,9 @@ Add it to a project:
   first names would pass the field-name test, so features with data-shaped keys should
   set `RedactionPolicy(allowedKeys:)`.
 - Regression cases contain user data by design. Capture them only in internal builds.
+- The regression corpus and the reporter's counts live in memory. Export the corpus with
+  `exportJSON()` before the process ends; `drainPending()` hands over each new
+  fingerprint once per process, without counts.
 
 ## What's in the package
 
@@ -223,7 +235,7 @@ Add it to a project:
 
 ## Tests
 
-85 XCTest cases (73 for `ShadowCutover`, 12 for `ShadowCutoverUI`). The ones that matter
+93 XCTest cases (81 for `ShadowCutover`, 12 for `ShadowCutoverUI`). The ones that matter
 most check a property against an implementation built to break it:
 
 - a candidate that writes an analytics event in shadow: the write never reaches the live
@@ -234,6 +246,11 @@ most check a property against an implementation built to break it:
   legacy serves, and the failure is counted; an input both sides reject is not;
 - a slow shadow that finishes after a rollback: its evidence is dropped, not counted in
   the new stage;
+- a candidate that fails on 1 input in 400 with 10% sampling and a 2% budget: it stays
+  at primary, because unsampled failures are not evidence any more than unsampled
+  successes are;
+- a read that threw on the serving side replays as the same failure, and a candidate
+  output that cannot be encoded counts against the candidate;
 - a candidate that puts an e-mail address in its output: the fingerprint names the path
   and contains neither the address nor any digit;
 - the regression replayer reports the buggy candidate as still diverging, and passes only
@@ -248,7 +265,7 @@ most check a property against an implementation built to break it:
 Run on macOS with Xcode 27.2 (Swift 6.4.2), after `rm -rf .build`:
 
 - `swift build -Xswiftc -warnings-as-errors`: **Build complete**, no warnings.
-- `swift test -Xswiftc -warnings-as-errors`: **85 tests, 0 failures**.
+- `swift test -Xswiftc -warnings-as-errors`: **93 tests, 0 failures**.
 - CI (`.github/workflows/ci.yml`, on GitHub's `macos-15` runner) repeats the clean build and
   the tests with warnings as errors, and builds both libraries for the iOS Simulator.
   Results are on the [Actions page](https://github.com/rajatslakhina/shadow-cutover-harness-kit/actions).

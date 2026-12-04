@@ -56,7 +56,7 @@ final class CutoverControllerTests: XCTestCase {
         return try CutoverController(feature: "f", candidateRevision: "r", config: config, initialStage: stage, windowCapacity: capacity)
     }
 
-    func testPromotionNeedsAFullEvidenceWindow() async throws {
+    func testPromotionNeedsMinComparisons() async throws {
         let c = try controller()
         for _ in 0..<4 {
             let decision = await c.record(.match, epoch: 0)
@@ -86,7 +86,12 @@ final class CutoverControllerTests: XCTestCase {
         let decision = await c.record(.match, epoch: 0)
         XCTAssertEqual(decision, .rolledBack(to: .shadow, reason: .divergenceBudgetExceeded))
         let transitions = await c.transitions
-        XCTAssertEqual(transitions, [Transition(from: .primaryWithFallback, to: .shadow, reason: .divergenceBudgetExceeded)])
+        XCTAssertEqual(transitions.count, 1)
+        guard let only = transitions.first else { return }
+        XCTAssertEqual([only.from, only.to], [.primaryWithFallback, .shadow])
+        XCTAssertEqual(only.reason, .divergenceBudgetExceeded)
+        XCTAssertEqual(only.evidence.divergences, 1, "the transition keeps the evidence it was decided on")
+        XCTAssertEqual(only.evidence.total, 3)
     }
 
     func testCandidateFailuresRollBack() async throws {
@@ -163,7 +168,9 @@ final class CutoverControllerTests: XCTestCase {
         let decision = await c.apply(testConfig(version: 2, maxStage: .canary))
         XCTAssertEqual(decision, .appliedAndDemoted(to: .canary))
         let transitions = await c.transitions
-        XCTAssertEqual(transitions.last, Transition(from: .primaryWithFallback, to: .canary, reason: .killSwitch))
+        XCTAssertEqual(transitions.last?.from, .primaryWithFallback)
+        XCTAssertEqual(transitions.last?.to, .canary)
+        XCTAssertEqual(transitions.last?.reason, .killSwitch)
     }
 
     func testChangingTheCanarySplitStartsANewEpoch() async throws {

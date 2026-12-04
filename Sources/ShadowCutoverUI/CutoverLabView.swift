@@ -9,10 +9,14 @@ import SwiftUI
 public struct CutoverLabView: View {
     private let lab: CutoverLab
     private let autoplay: LabScenario?
+    private let onAutoplayFinished: (@MainActor () -> Void)?
 
-    public init(lab: CutoverLab, autoplay: LabScenario? = nil) {
+    /// - Parameter onAutoplayFinished: called once the scripted scenario has finished
+    ///   (the demo uses it to tell its screenshot script the screen is final).
+    public init(lab: CutoverLab, autoplay: LabScenario? = nil, onAutoplayFinished: (@MainActor () -> Void)? = nil) {
         self.lab = lab
         self.autoplay = autoplay
+        self.onAutoplayFinished = onAutoplayFinished
     }
 
     public var body: some View {
@@ -34,7 +38,10 @@ public struct CutoverLabView: View {
             #endif
         }
         .task {
-            if let autoplay { await lab.play(autoplay) }
+            if let autoplay {
+                await lab.play(autoplay)
+                onAutoplayFinished?()
+            }
         }
     }
 
@@ -77,6 +84,8 @@ public struct CutoverLabView: View {
                 .font(.footnote.monospacedDigit())
         }
     }
+
+    private static let timelineLimit = 4
 
     private var promotionText: String {
         if lab.stage >= lab.maxStage {
@@ -140,11 +149,16 @@ public struct CutoverLabView: View {
     }
 
     private var timelineCard: some View {
-        Card(title: "Timeline") {
-            ForEach(lab.events.reversed()) { event in
+        Card(title: "Timeline (newest first)") {
+            ForEach(lab.events.suffix(Self.timelineLimit).reversed()) { event in
                 Text(event.text)
                     .font(.footnote)
                     .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            if lab.events.count > Self.timelineLimit {
+                Text("… \(lab.events.count - Self.timelineLimit) earlier")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
             }
         }
     }
