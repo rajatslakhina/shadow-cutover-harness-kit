@@ -1,0 +1,442 @@
+import Foundation
+
+/// Limits on what a shadow run may cost. None of them can affect the request being
+/// served: they bound only the comparison work.
+public struct ShadowBudget: Sendable {
+    /// Wall-clock limit for the shadow side. A candidate that exceeds it is a failure.
+    public var timeout: Duration
+    /// Shadows allowed in flight at once. Past this, new requests skip comparison
+    /// (`.saturated`) rather than queueing work behind the user.
+    public var maxConcurrentShadows: Int
+    /// Writes a shadow run may capture before it is stopped.
+    public var maxShadowWrites: Int
+    /// Reads + writes recorded on the serving side; past this the request is still
+    /// served but not compared (`.recordingOverflow`).
+    public var maxRecordedEvents: Int
+    /// Divergences kept per comparison; the fingerprint is marked truncated past this.
+    public var maxDivergencesPerComparison: Int
+    /// Priority of the detached shadow task.
+    public var priority: TaskPriority
+
+    public init(
+        timeout: Duration = .milliseconds(250),
+        maxConcurrentShadows: Int = 2,
+        maxShadowWrites: Int = 64,
+        maxRecordedEvents: Int = 256,
+        maxDivergencesPerComparison: Int = 32,
+        priority: TaskPriority = .background
+    ) {
+        self.timeout = timeout
+        self.maxConcurrentShadows = max(1, maxConcurrentShadows)
+        self.maxShadowWrites = max(0, maxShadowWrites)
+        self.maxRecordedEvents = max(0, maxRecordedEvents)
+        self.maxDivergencesPerComparison = max(1, maxDivergencesPerComparison)
+        self.priority = priority
+    }
+}
+
+/// Why a request produced no comparison.
+public enum SkipReason: String, Sendable, Hashable, CaseIterable {
+    case notSampled
+    case saturated
+    case recordingOverflow
+    case noShadowAtStage
+    case candidateFellBack
+    case encodingFailed
+    case legacyShadowFailed
+    case cancelled
+}
+
+public enum ComparisonOutcome: Sendable, Hashable {
+    case match
+    case diverged(DivergenceFingerprint)
+    /// The candidate, running as the shadow, timed out, read a key legacy never read,
+    /// or exceeded its write budget. Counts as a candidate failure.
+    case shadowFailed(DivergenceFingerprint)
+    case skipped(SkipReason)
+}
+
+/// The comparison attached to a served request.
+public enum ShadowStatus: Sendable {
+    case scheduled(Task<ComparisonOutcome, Never>)
+    case skipped(SkipReason)
+
+    /// Waits for the comparison, if one was scheduled. Never needed on the serving
+    /// path; tests and dashboards use it.
+    public var outcome: ComparisonOutcome {
+        get async {
+            switch self {
+            case .scheduled(let task): return await task.value
+            case .skipped(let reason): return .skipped(reason)
+            }
+        }
+    }
+}
+
+/// A served response and how it was produced.
+public struct Served<Output: Sendable>: Sendable {
+    public let value: Output
+    public let servedBy: Side
+    /// True when the candidate threw while serving and legacy produced `value`.
+    public let fellBack: Bool
+    public let shadow: ShadowStatus
+}
+
+/// Running totals for one harness.
+public struct HarnessCounters: Sendable, Hashable {
+    public internal(set) var servedByLegacy = 0
+    public internal(set) var servedByCandidate = 0
+    public internal(set) var fallbacks = 0
+    public internal(set) var matches = 0
+    public internal(set) var divergences = 0
+    public internal(set) var shadowFailures = 0
+    public internal(set) var skipped: [SkipReason: Int] = [:]
+
+    public init() {}
+}
+
+/// Opt-in capture of full regression cases (input + recorded reads + legacy
+/// observation) for divergences. **These contain user data.** Enable only in internal
+/// or dogfood builds; production builds ship fingerprints only.
+public struct RegressionCapture<Input: Sendable>: Sendable {
+    public let corpus: RegressionCorpus
+    public let encode: @Sendable (Input) -> Data?
+
+    public init(corpus: RegressionCorpus, encode: @escaping @Sendable (Input) -> Data?) {
+        self.corpus = corpus
+        self.encode = encode
+    }
+}
+
+/// Runs a legacy implementation and an agent-written candidate side by side, serves
+/// one of them according to the controller's stage, and compares the two off the
+/// serving path.
+///
+/// Guarantees:
+/// - **The served result never waits on the comparison.** The shadow side runs in a
+///   detached task after the serving side has returned.
+/// - **The shadow side cannot cause side effects.** It runs against a `ReplayPort`
+///   that serves the serving side's recorded reads and captures its writes.
+/// - **A candidate that throws while serving has caused no side effects** (its writes
+///   were staged) and legacy serves the request instead (except in `candidateOnly`).
+/// - **Comparison work is bounded** by `ShadowBudget`.
+/// - **Only fingerprints leave the device** unless `RegressionCapture` is configured.
+public actor ShadowHarness<Input: Sendable, Output: Encodable & Sendable> {
+    public typealias Implementation = @Sendable (Input, any EffectPort) async throws -> Output
+
+    public nonisolated let controller: CutoverController
+    private let legacy: Implementation
+    private let candidate: Implementation
+    private let normalizer: Normalizer
+    private let redaction: RedactionPolicy
+    private let budget: ShadowBudget
+    private let reporter: FingerprintReporter?
+    private let capture: RegressionCapture<Input>?
+    private var sampler: SplitMix64
+    private var inFlight: [UInt64: Task<ComparisonOutcome, Never>] = [:]
+    private var nextShadowID: UInt64 = 0
+    private var tally = HarnessCounters()
+
+    public init(
+        controller: CutoverController,
+        legacy: @escaping Implementation,
+        candidate: @escaping Implementation,
+        normalizer: Normalizer = Normalizer(),
+        redaction: RedactionPolicy = .fieldNamesOnly,
+        budget: ShadowBudget = ShadowBudget(),
+        reporter: FingerprintReporter? = nil,
+        capture: RegressionCapture<Input>? = nil,
+        samplingSeed: UInt64 = UInt64.random(in: UInt64.min...UInt64.max)
+    ) {
+        self.controller = controller
+        self.legacy = legacy
+        self.candidate = candidate
+        self.normalizer = normalizer
+        self.redaction = redaction
+        self.budget = budget
+        self.reporter = reporter
+        self.capture = capture
+        self.sampler = SplitMix64(seed: samplingSeed)
+    }
+
+    public var counters: HarnessCounters { tally }
+    public var shadowsInFlight: Int { inFlight.count }
+
+    /// Serves one request.
+    ///
+    /// - Parameters:
+    ///   - subject: a stable, non-secret identifier (install ID, hashed user ID) used
+    ///     only for canary bucketing. It is hashed locally and never reported.
+    ///   - live: the real effects: database, network, clock.
+    /// - Throws: whatever the serving implementation throws. In stages with a
+    ///   fallback, a candidate error is not thrown; legacy's result (or error) is.
+    public func execute(_ input: Input, subject: String, live: any EffectPort) async throws -> Served<Output> {
+        // One snapshot per request: actor re-entrancy means the stage may change while
+        // this request awaits, and every decision below must use the same routing.
+        let snapshot = await controller.snapshot()
+        let bucket = StableBucket.bucket(subject: subject, salt: controller.feature)
+        switch snapshot.stage {
+        case .shadow:
+            return try await legacyServes(input, live: live, snapshot: snapshot)
+        case .canary:
+            if StableBucket.isInside(bucket: bucket, percent: snapshot.canaryPercent) {
+                return try await candidateServes(input, live: live, snapshot: snapshot)
+            }
+            return try await legacyServes(input, live: live, snapshot: snapshot)
+        case .primaryWithFallback:
+            return try await candidateServes(input, live: live, snapshot: snapshot)
+        case .candidateOnly:
+            do {
+                let value = try await candidate(input, live)
+                tally.servedByCandidate.saturatingIncrement()
+                return Served(value: value, servedBy: .candidate, fellBack: false, shadow: skip(.noShadowAtStage))
+            } catch {
+                if !Self.isCancellation(error) {
+                    await controller.record(.candidateFailure, epoch: snapshot.epoch)
+                }
+                throw error
+            }
+        }
+    }
+
+    /// Waits until every shadow scheduled so far has finished and been recorded.
+    public func waitForShadows() async {
+        while !inFlight.isEmpty {
+            for task in Array(inFlight.values) {
+                _ = await task.value
+            }
+        }
+    }
+
+    // MARK: - Serving paths
+
+    private func legacyServes(_ input: Input, live: any EffectPort, snapshot: CutoverSnapshot) async throws -> Served<Output> {
+        let recorder = RecordingPort(base: live, maxEvents: budget.maxRecordedEvents)
+        let result: Result<Output, any Error>
+        do {
+            result = .success(try await legacy(input, recorder))
+        } catch {
+            result = .failure(error)
+        }
+        tally.servedByLegacy.saturatingIncrement()
+
+        let observed: Observed<Output>
+        switch result {
+        case .success(let value):
+            observed = .value(value)
+        case .failure(let error):
+            if Self.isCancellation(error) { throw error }
+            observed = .failed
+        }
+        let log = await recorder.log()
+        let status = scheduleShadow(of: .candidate, input: input, primary: observed, log: log, snapshot: snapshot)
+        // A legacy error is rethrown unchanged (behaviour must not change in shadow),
+        // but the comparison still runs: error parity is part of equivalence.
+        let value = try result.get()
+        return Served(value: value, servedBy: .legacy, fellBack: false, shadow: status)
+    }
+
+    private func candidateServes(_ input: Input, live: any EffectPort, snapshot: CutoverSnapshot) async throws -> Served<Output> {
+        let staging = StagingPort(base: live, maxEvents: budget.maxRecordedEvents)
+        let value: Output
+        do {
+            value = try await candidate(input, staging)
+        } catch {
+            if Self.isCancellation(error) { throw error }
+            // Nothing the candidate wrote has reached `live`, so legacy can serve from scratch.
+            tally.fallbacks.saturatingIncrement()
+            await controller.record(.candidateFailure, epoch: snapshot.epoch)
+            let fallback = try await legacy(input, live)
+            tally.servedByLegacy.saturatingIncrement()
+            return Served(value: fallback, servedBy: .legacy, fellBack: true, shadow: skip(.candidateFellBack))
+        }
+        // A commit failure is the live store failing, not the candidate: it is thrown,
+        // not retried through legacy, which could re-apply the writes that did land.
+        try await staging.commit()
+        tally.servedByCandidate.saturatingIncrement()
+        let log = await staging.log()
+        let status = scheduleShadow(of: .legacy, input: input, primary: .value(value), log: log, snapshot: snapshot)
+        return Served(value: value, servedBy: .candidate, fellBack: false, shadow: status)
+    }
+
+    // MARK: - Shadow
+
+    private func scheduleShadow(
+        of shadowSide: Side,
+        input: Input,
+        primary: Observed<Output>,
+        log: EffectLog,
+        snapshot: CutoverSnapshot
+    ) -> ShadowStatus {
+        if log.overflowed { return skip(.recordingOverflow) }
+        guard sampler.nextUnit() < snapshot.samplingRate else { return skip(.notSampled) }
+        guard inFlight.count < budget.maxConcurrentShadows else { return skip(.saturated) }
+
+        let id = nextShadowID
+        nextShadowID &+= 1
+        let job = ShadowJob(
+            feature: controller.feature,
+            candidateRevision: controller.candidateRevision,
+            stage: snapshot.stage,
+            shadowSide: shadowSide,
+            implementation: shadowSide == .candidate ? candidate : legacy,
+            normalizer: normalizer,
+            redaction: redaction,
+            budget: budget,
+            encodeInput: capture?.encode
+        )
+        let epoch = snapshot.epoch
+        // Detached so the shadow neither inherits this actor (it would serialise every
+        // comparison behind the harness) nor the caller's priority.
+        let task = Task.detached(priority: budget.priority) { [job] in
+            let result = await job.run(input: input, primary: primary, log: log)
+            await self.finishShadow(id: id, result: result, epoch: epoch)
+            return result.outcome
+        }
+        // `finishShadow` is isolated to this actor, so it cannot run before this line.
+        inFlight[id] = task
+        return .scheduled(task)
+    }
+
+    private func finishShadow(id: UInt64, result: ShadowJobResult, epoch: UInt64) async {
+        inFlight[id] = nil
+        let sample: Sample?
+        switch result.outcome {
+        case .match:
+            tally.matches.saturatingIncrement()
+            sample = .match
+        case .diverged:
+            tally.divergences.saturatingIncrement()
+            sample = .divergence
+        case .shadowFailed:
+            tally.shadowFailures.saturatingIncrement()
+            sample = .candidateFailure
+        case .skipped(let reason):
+            tally.skipped[reason, default: 0].saturatingIncrement()
+            sample = nil
+        }
+        // All state above is updated before the first suspension point below.
+        if let sample {
+            await controller.record(sample, epoch: epoch)
+        }
+        switch result.outcome {
+        case .diverged(let fingerprint), .shadowFailed(let fingerprint):
+            if let reporter { await reporter.ingest(fingerprint) }
+        case .match, .skipped:
+            break
+        }
+        if let regression = result.regression, let capture {
+            await capture.corpus.capture(regression)
+        }
+    }
+
+    private func skip(_ reason: SkipReason) -> ShadowStatus {
+        tally.skipped[reason, default: 0].saturatingIncrement()
+        return .skipped(reason)
+    }
+
+    static func isCancellation(_ error: any Error) -> Bool {
+        error is CancellationError
+    }
+}
+
+struct ShadowJobResult: Sendable {
+    let outcome: ComparisonOutcome
+    let regression: RegressionCase?
+}
+
+/// Everything a shadow run needs, captured by value so it runs with no access to the
+/// harness's state.
+struct ShadowJob<Input: Sendable, Output: Encodable & Sendable>: Sendable {
+    let feature: String
+    let candidateRevision: String
+    let stage: CutoverStage
+    let shadowSide: Side
+    let implementation: @Sendable (Input, any EffectPort) async throws -> Output
+    let normalizer: Normalizer
+    let redaction: RedactionPolicy
+    let budget: ShadowBudget
+    let encodeInput: (@Sendable (Input) -> Data?)?
+
+    func run(input: Input, primary: Observed<Output>, log: EffectLog) async -> ShadowJobResult {
+        let replay = ReplayPort(reads: log.reads, maxWrites: budget.maxShadowWrites)
+        let implementation = self.implementation
+        let race = await Deadline.race(timeout: budget.timeout) {
+            try await implementation(input, replay)
+        }
+
+        let shadowObserved: Observed<Output>
+        switch race {
+        case .value(let value):
+            shadowObserved = .value(value)
+        case .timedOut:
+            return failure(.timedOut)
+        case .threw(let error):
+            if let shadowError = error as? ShadowError {
+                switch shadowError {
+                case .unrecordedRead: return failure(.unrecordedRead)
+                case .writeBudgetExceeded: return failure(.writeBudgetExceeded)
+                }
+            }
+            if error is CancellationError {
+                return ShadowJobResult(outcome: .skipped(.cancelled), regression: nil)
+            }
+            shadowObserved = .failed
+        }
+
+        let shadowWrites = await replay.capturedWrites()
+        guard
+            let primaryDocument = ObservationDocument.make(primary, writes: log.writes),
+            let shadowDocument = ObservationDocument.make(shadowObserved, writes: shadowWrites)
+        else {
+            return ShadowJobResult(outcome: .skipped(.encodingFailed), regression: nil)
+        }
+        let legacyDocument = shadowSide == .candidate ? primaryDocument : shadowDocument
+        let candidateDocument = shadowSide == .candidate ? shadowDocument : primaryDocument
+
+        let diff = Differ(maxDivergences: budget.maxDivergencesPerComparison).diff(
+            legacy: normalizer.normalize(legacyDocument),
+            candidate: normalizer.normalize(candidateDocument),
+            normalizer: normalizer
+        )
+        if diff.isMatch {
+            return ShadowJobResult(outcome: .match, regression: nil)
+        }
+        let fingerprint = DivergenceFingerprint(
+            feature: feature,
+            candidateRevision: candidateRevision,
+            stage: stage,
+            shadowSide: shadowSide,
+            diff: diff,
+            redaction: redaction
+        )
+        var regression: RegressionCase?
+        if let encodeInput, let encoded = encodeInput(input) {
+            regression = RegressionCase(
+                feature: feature,
+                candidateRevision: candidateRevision,
+                fingerprintID: fingerprint.id,
+                signature: fingerprint.signature,
+                input: encoded,
+                reads: log.reads,
+                expected: legacyDocument
+            )
+        }
+        return ShadowJobResult(outcome: .diverged(fingerprint), regression: regression)
+    }
+
+    private func failure(_ failure: ShadowFailure) -> ShadowJobResult {
+        guard shadowSide == .candidate else {
+            // Legacy failing in the shadow role says nothing about the candidate.
+            return ShadowJobResult(outcome: .skipped(.legacyShadowFailed), regression: nil)
+        }
+        let fingerprint = DivergenceFingerprint(
+            feature: feature,
+            candidateRevision: candidateRevision,
+            stage: stage,
+            shadowSide: shadowSide,
+            failure: failure
+        )
+        return ShadowJobResult(outcome: .shadowFailed(fingerprint), regression: nil)
+    }
+}

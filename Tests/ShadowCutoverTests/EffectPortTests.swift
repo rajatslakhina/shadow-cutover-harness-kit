@@ -1,0 +1,122 @@
+import Foundation
+import XCTest
+@testable import ShadowCutover
+
+final class EffectPortTests: XCTestCase {
+    func testReplayServesRecordedReadsInOrderThenRepeatsTheLast() async throws {
+        let replay = ReplayPort(
+            reads: [RecordedRead(key: "k", value: bytes("1")), RecordedRead(key: "k", value: bytes("2"))],
+            maxWrites: 4
+        )
+        let first = try await replay.read("k")
+        let second = try await replay.read("k")
+        let third = try await replay.read("k")
+        XCTAssertEqual([first, second, third], [bytes("1"), bytes("2"), bytes("2")])
+    }
+
+    func testReplayRefusesAnUnrecordedKeyRatherThanReadingLive() async {
+        let replay = ReplayPort(reads: [], maxWrites: 4)
+        do {
+            _ = try await replay.read("never")
+            XCTFail("expected unrecordedRead")
+        } catch {
+            XCTAssertEqual(error as? ShadowError, .unrecordedRead)
+        }
+    }
+
+    func testReplayRecordsANilReadAsAValue() async throws {
+        let replay = ReplayPort(reads: [RecordedRead(key: "missing", value: nil)], maxWrites: 0)
+        let value = try await replay.read("missing")
+        XCTAssertNil(value)
+    }
+
+    func testReplayReadsItsOwnWritesAndEnforcesTheWriteBudget() async throws {
+        let replay = ReplayPort(reads: [RecordedRead(key: "k", value: bytes("old"))], maxWrites: 1)
+        try await replay.write("k", bytes("new"))
+        let value = try await replay.read("k")
+        XCTAssertEqual(value, bytes("new"))
+        do {
+            try await replay.write("k2", bytes("x"))
+            XCTFail("expected writeBudgetExceeded")
+        } catch {
+            XCTAssertEqual(error as? ShadowError, .writeBudgetExceeded)
+        }
+        let writes = await replay.capturedWrites()
+        XCTAssertEqual(writes, [EffectWrite(key: "k", value: bytes("new"))])
+    }
+
+    func testStagingBuffersWritesUntilCommitThenAppliesThemOnceInOrder() async throws {
+        let live = MemoryStore(["k": bytes("live")])
+        let staging = StagingPort(base: live, maxEvents: 16)
+        try await staging.write("k", bytes("a"))
+        try await staging.write("j", bytes("b"))
+        let ownRead = try await staging.read("k")
+        XCTAssertEqual(ownRead, bytes("a"))
+        var liveWrites = await live.writes
+        XCTAssertTrue(liveWrites.isEmpty, "nothing reaches live before commit")
+        try await staging.commit()
+        try await staging.commit()
+        liveWrites = await live.writes
+        XCTAssertEqual(liveWrites, [EffectWrite(key: "k", value: bytes("a")), EffectWrite(key: "j", value: bytes("b"))])
+    }
+
+    func testRecordingKeepsForwardingPastItsBudget() async throws {
+        let live = MemoryStore()
+        let recorder = RecordingPort(base: live, maxEvents: 1)
+        try await recorder.write("a", bytes("1"))
+        try await recorder.write("b", bytes("2"))
+        let liveWrites = await live.writes
+        XCTAssertEqual(liveWrites.count, 2, "the user's writes are never dropped")
+        let log = await recorder.log()
+        XCTAssertEqual(log.writes.count, 1)
+        XCTAssertTrue(log.overflowed)
+    }
+}
+
+final class ReporterAndCorpusTests: XCTestCase {
+    private func fp(_ path: String) -> DivergenceFingerprint {
+        DivergenceFingerprint(feature: "f", candidateRevision: "r", stage: .shadow, shadowSide: .candidate,
+                              signature: ["valueMismatch@\(path)"], truncated: false)
+    }
+
+    func testReporterQueuesEachFingerprintOnceAndCounts() async {
+        let reporter = FingerprintReporter()
+        let first = await reporter.ingest(fp("a"))
+        let again = await reporter.ingest(fp("a"))
+        XCTAssertTrue(first)
+        XCTAssertFalse(again)
+        let drained = await reporter.drainPending()
+        XCTAssertEqual(drained.map(\.signature), [["valueMismatch@a"]])
+        let empty = await reporter.drainPending()
+        XCTAssertTrue(empty.isEmpty)
+        let top = await reporter.top(5)
+        XCTAssertEqual(top.first?.count, 2)
+    }
+
+    func testReporterMemoryIsBounded() async {
+        let reporter = FingerprintReporter(capacity: 3, maxPending: 2)
+        for name in ["a", "b", "c", "d"] { await reporter.ingest(fp(name)) }
+        let tracked = await reporter.top(10)
+        XCTAssertEqual(tracked.count, 3)
+        XCTAssertFalse(tracked.contains { $0.fingerprint.signature == ["valueMismatch@a"] }, "least recently seen is evicted")
+        let pending = await reporter.drainPending()
+        XCTAssertEqual(pending.count, 2)
+        let dropped = await reporter.droppedPending
+        XCTAssertEqual(dropped, 2)
+    }
+
+    func testCorpusKeepsOneCasePerFingerprintUpToCapacity() async {
+        let corpus = RegressionCorpus(capacity: 2)
+        func regression(_ id: UInt64) -> RegressionCase {
+            RegressionCase(feature: "f", candidateRevision: "r", fingerprintID: id, signature: [],
+                           input: Data(), reads: [], expected: .null)
+        }
+        let a = await corpus.capture(regression(1))
+        let duplicate = await corpus.capture(regression(1))
+        let b = await corpus.capture(regression(2))
+        let overflow = await corpus.capture(regression(3))
+        XCTAssertEqual([a, duplicate, b, overflow], [true, false, true, false])
+        let all = await corpus.all()
+        XCTAssertEqual(all.map(\.fingerprintID), [1, 2])
+    }
+}

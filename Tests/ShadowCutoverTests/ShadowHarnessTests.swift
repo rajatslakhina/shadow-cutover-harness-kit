@@ -1,0 +1,274 @@
+import Foundation
+import XCTest
+@testable import ShadowCutover
+
+final class ShadowHarnessTests: XCTestCase {
+    private let base = ["base": bytes("2")]
+
+    func testShadowServesLegacyAndAnEquivalentCandidateMatches() async throws {
+        let live = MemoryStore(base)
+        let harness = try makeHarness(config: testConfig(maxStage: .shadow))
+        let served = try await harness.execute(3, subject: "u", live: live)
+        XCTAssertEqual(served.value, Doubled(value: 6, note: "ok"))
+        XCTAssertEqual(served.servedBy, .legacy)
+        let outcome = await served.shadow.outcome
+        XCTAssertEqual(outcome, .match)
+        let writes = await live.writes
+        XCTAssertEqual(writes, [EffectWrite(key: "out/3", value: bytes("6"))], "only the serving side wrote")
+    }
+
+    func testABuggyCandidateIsCaughtInOutputAndWrites() async throws {
+        let harness = try makeHarness(config: testConfig(maxStage: .shadow), candidate: buggyCandidate)
+        let served = try await harness.execute(3, subject: "u", live: MemoryStore(base))
+        guard case .diverged(let fp) = await served.shadow.outcome else {
+            return XCTFail("expected a divergence")
+        }
+        XCTAssertEqual(fp.signature, ["valueMismatch@output.value", "valueMismatch@writes.*.value"])
+        XCTAssertEqual(fp.shadowSide, .candidate)
+    }
+
+    func testShadowCandidateWritesNeverReachLiveAndExtraWritesAreDivergences() async throws {
+        let sneaky: ShadowHarness<Int, Doubled>.Implementation = { input, effects in
+            try await effects.write("analytics/event", bytes("{}"))
+            return try await legacyImpl(input, effects)
+        }
+        let live = MemoryStore(base)
+        let harness = try makeHarness(config: testConfig(maxStage: .shadow), candidate: sneaky)
+        let served = try await harness.execute(4, subject: "u", live: live)
+        guard case .diverged(let fp) = await served.shadow.outcome else {
+            return XCTFail("an extra write is a behaviour change")
+        }
+        XCTAssertTrue(fp.signature.contains("countMismatch@writes"))
+        let values = await live.values
+        XCTAssertNil(values["analytics/event"], "the shadow write must not reach the live store")
+    }
+
+    func testShadowReadOfAKeyLegacyNeverReadFailsInsteadOfReadingLive() async throws {
+        let curious: ShadowHarness<Int, Doubled>.Implementation = { input, effects in
+            _ = try await effects.read("secret/other")
+            return try await legacyImpl(input, effects)
+        }
+        let live = MemoryStore(base)
+        let harness = try makeHarness(config: testConfig(maxStage: .shadow), candidate: curious)
+        let served = try await harness.execute(1, subject: "u", live: live)
+        guard case .shadowFailed(let fp) = await served.shadow.outcome else {
+            return XCTFail("expected shadowFailed")
+        }
+        XCTAssertEqual(fp.signature, ["shadowFailed@unrecordedRead"])
+        let reads = await live.readKeys
+        XCTAssertEqual(reads, ["base"])
+        let stats = await harness.controller.stats
+        XCTAssertEqual(stats.candidateFailures, 1)
+    }
+
+    func testFingerprintCarriesNoInputOutputOrWrittenValues() async throws {
+        let leaky: ShadowHarness<Int, Doubled>.Implementation = { input, effects in
+            let real = try await legacyImpl(input, effects)
+            return Doubled(value: real.value, note: "jane.doe@example.com")
+        }
+        let harness = try makeHarness(config: testConfig(maxStage: .shadow), candidate: leaky)
+        let served = try await harness.execute(777, subject: "u", live: MemoryStore(base))
+        guard case .diverged(let fp) = await served.shadow.outcome else { return XCTFail("expected divergence") }
+        XCTAssertEqual(fp.signature, ["valueMismatch@output.note"])
+        // No digits anywhere in the signature, so neither the input (777) nor the
+        // output (1554) can be in it; and the encoded fingerprint has no note text.
+        XCTAssertFalse(fp.signature.joined().contains { $0.isNumber })
+        let uploaded = String(decoding: try JSONEncoder().encode(fp), as: UTF8.self)
+        for secret in ["jane", "example.com", "\"ok\""] {
+            XCTAssertFalse(uploaded.contains(secret), "fingerprint leaked \(secret)")
+        }
+    }
+
+    func testCandidateThatThrowsWhileServingFallsBackWithNoSideEffects() async throws {
+        let halfDone: ShadowHarness<Int, Doubled>.Implementation = { _, effects in
+            try await effects.write("partial", bytes("1"))
+            throw TestError.boom
+        }
+        let live = MemoryStore(base)
+        let harness = try makeHarness(initialStage: .primaryWithFallback, candidate: halfDone)
+        let served = try await harness.execute(5, subject: "u", live: live)
+        XCTAssertEqual(served.servedBy, .legacy)
+        XCTAssertTrue(served.fellBack)
+        XCTAssertEqual(served.value.value, 10)
+        let values = await live.values
+        XCTAssertNil(values["partial"], "a failed candidate's staged writes are discarded")
+        let stats = await harness.controller.stats
+        XCTAssertEqual(stats.candidateFailures, 1)
+        let counters = await harness.counters
+        XCTAssertEqual(counters.fallbacks, 1)
+    }
+
+    func testCandidateServingCommitsItsWritesAndLegacyShadowsIt() async throws {
+        let live = MemoryStore(base)
+        let harness = try makeHarness(initialStage: .primaryWithFallback)
+        let served = try await harness.execute(5, subject: "u", live: live)
+        XCTAssertEqual(served.servedBy, .candidate)
+        let outcome = await served.shadow.outcome
+        XCTAssertEqual(outcome, .match)
+        let writes = await live.writes
+        XCTAssertEqual(writes, [EffectWrite(key: "out/5", value: bytes("10"))])
+    }
+
+    func testCanaryRoutesEachSubjectStably() async throws {
+        let subjects = (0..<200).map { "install-\($0)" }
+        guard
+            let inside = subjects.first(where: { StableBucket.isInside(bucket: StableBucket.bucket(subject: $0, salt: "doubler"), percent: 50) }),
+            let outside = subjects.first(where: { !StableBucket.isInside(bucket: StableBucket.bucket(subject: $0, salt: "doubler"), percent: 50) })
+        else { return XCTFail("200 subjects should land on both sides of a 50% canary") }
+        let harness = try makeHarness(config: testConfig(canaryPercent: 50), initialStage: .canary)
+        for _ in 0..<3 {
+            let a = try await harness.execute(1, subject: inside, live: MemoryStore(base))
+            let b = try await harness.execute(1, subject: outside, live: MemoryStore(base))
+            XCTAssertEqual(a.servedBy, .candidate)
+            XCTAssertEqual(b.servedBy, .legacy)
+            await harness.waitForShadows()
+        }
+    }
+
+    func testSaturationSkipsComparisonInsteadOfQueueing() async throws {
+        let slow: ShadowHarness<Int, Doubled>.Implementation = { input, effects in
+            try await Task.sleep(for: .milliseconds(300))
+            return try await legacyImpl(input, effects)
+        }
+        let harness = try makeHarness(
+            config: testConfig(maxStage: .shadow),
+            candidate: slow,
+            budget: ShadowBudget(timeout: .seconds(5), maxConcurrentShadows: 1)
+        )
+        let first = try await harness.execute(1, subject: "u", live: MemoryStore(base))
+        let second = try await harness.execute(2, subject: "u", live: MemoryStore(base))
+        guard case .skipped(.saturated) = second.shadow else { return XCTFail("expected saturated skip") }
+        let outcome = await first.shadow.outcome
+        XCTAssertEqual(outcome, .match)
+        let inFlight = await harness.shadowsInFlight
+        XCTAssertEqual(inFlight, 0)
+    }
+
+    func testShadowTimeoutCountsAgainstTheCandidate() async throws {
+        let stuck: ShadowHarness<Int, Doubled>.Implementation = { input, effects in
+            try await Task.sleep(for: .seconds(30))
+            return try await legacyImpl(input, effects)
+        }
+        let harness = try makeHarness(
+            config: testConfig(maxStage: .shadow),
+            candidate: stuck,
+            budget: ShadowBudget(timeout: .milliseconds(50))
+        )
+        let started = ContinuousClock.now
+        let served = try await harness.execute(1, subject: "u", live: MemoryStore(base))
+        guard case .shadowFailed(let fp) = await served.shadow.outcome else { return XCTFail("expected timeout") }
+        XCTAssertEqual(fp.signature, ["shadowFailed@timedOut"])
+        XCTAssertLessThan(ContinuousClock.now - started, .seconds(10), "a cooperative candidate is cancelled at the deadline")
+        let stats = await harness.controller.stats
+        XCTAssertEqual(stats.candidateFailures, 1)
+    }
+
+    func testLegacyErrorIsRethrownAndErrorParityIsCompared() async throws {
+        let parity = try makeHarness(config: testConfig(maxStage: .shadow))
+        do {
+            _ = try await parity.execute(-1, subject: "u", live: MemoryStore(base))
+            XCTFail("legacy's error must reach the caller")
+        } catch {
+            XCTAssertEqual(error as? TestError, .boom)
+        }
+        await parity.waitForShadows()
+        let matched = await parity.counters.matches
+        XCTAssertEqual(matched, 1, "both failed: a match")
+
+        let lenient: ShadowHarness<Int, Doubled>.Implementation = { _, _ in Doubled(value: 0, note: "ok") }
+        let mismatch = try makeHarness(config: testConfig(maxStage: .shadow), candidate: lenient)
+        _ = try? await mismatch.execute(-1, subject: "u", live: MemoryStore(base))
+        await mismatch.waitForShadows()
+        let diverged = await mismatch.counters.divergences
+        XCTAssertEqual(diverged, 1, "legacy failed, candidate succeeded: a divergence")
+    }
+
+    func testCandidateOnlyHasNoShadowAndNoFallback() async throws {
+        let legacyCalls = CallCounter()
+        let countingLegacy: ShadowHarness<Int, Doubled>.Implementation = { input, effects in
+            await legacyCalls.hit()
+            return try await legacyImpl(input, effects)
+        }
+        let failing: ShadowHarness<Int, Doubled>.Implementation = { _, _ in throw TestError.boom }
+        let harness = try makeHarness(
+            config: testConfig(maxStage: .candidateOnly),
+            initialStage: .candidateOnly,
+            legacy: countingLegacy,
+            candidate: failing
+        )
+        do {
+            _ = try await harness.execute(1, subject: "u", live: MemoryStore(base))
+            XCTFail("no fallback in candidateOnly")
+        } catch {
+            XCTAssertEqual(error as? TestError, .boom)
+        }
+        let calls = await legacyCalls.count
+        XCTAssertEqual(calls, 0)
+    }
+
+    func testCallerCancellationIsNotEvidenceAgainstEitherSide() async throws {
+        let slowLegacy: ShadowHarness<Int, Doubled>.Implementation = { input, effects in
+            try await Task.sleep(for: .seconds(30))
+            return try await legacyImpl(input, effects)
+        }
+        let harness = try makeHarness(config: testConfig(maxStage: .shadow), legacy: slowLegacy)
+        let base = self.base
+        let request = Task { try await harness.execute(1, subject: "u", live: MemoryStore(base)) }
+        try await Task.sleep(for: .milliseconds(50))
+        request.cancel()
+        let result = await request.result
+        XCTAssertThrowsError(try result.get()) { XCTAssertTrue($0 is CancellationError) }
+        let stats = await harness.controller.stats
+        XCTAssertEqual(stats.total, 0)
+        let inFlight = await harness.shadowsInFlight
+        XCTAssertEqual(inFlight, 0)
+    }
+
+    func testRecordingOverflowServesButDoesNotCompare() async throws {
+        let harness = try makeHarness(config: testConfig(maxStage: .shadow), budget: ShadowBudget(maxRecordedEvents: 0))
+        let served = try await harness.execute(1, subject: "u", live: MemoryStore(base))
+        XCTAssertEqual(served.value.value, 2)
+        guard case .skipped(.recordingOverflow) = served.shadow else { return XCTFail("expected overflow skip") }
+    }
+
+    func testZeroSamplingRateComparesNothing() async throws {
+        let harness = try makeHarness(config: testConfig(samplingRate: 0, maxStage: .shadow))
+        for input in 0..<20 {
+            let served = try await harness.execute(input, subject: "u", live: MemoryStore(base))
+            guard case .skipped(.notSampled) = served.shadow else { return XCTFail("expected notSampled") }
+        }
+    }
+
+    func testEvidencePromotesThroughStagesAndDivergenceRollsBack() async throws {
+        let good = try makeHarness()
+        for input in 0..<20 {
+            _ = try await good.execute(input, subject: "install-\(input)", live: MemoryStore(base))
+            await good.waitForShadows()
+        }
+        let reached = await good.controller.currentStage
+        XCTAssertEqual(reached, .primaryWithFallback)
+
+        let bad = try makeHarness(initialStage: .primaryWithFallback, candidate: buggyCandidate)
+        for input in [1, 3, 5] {
+            _ = try await bad.execute(input, subject: "u", live: MemoryStore(base))
+            await bad.waitForShadows()
+        }
+        let rolledBack = await bad.controller.currentStage
+        XCTAssertEqual(rolledBack, .shadow)
+        let transitions = await bad.controller.transitions
+        XCTAssertEqual(transitions.last?.reason, .divergenceBudgetExceeded)
+    }
+
+    func testReporterReceivesEachDistinctFingerprintOnce() async throws {
+        let reporter = FingerprintReporter()
+        let harness = try makeHarness(config: testConfig(maxStage: .shadow), candidate: buggyCandidate, reporter: reporter)
+        for input in [1, 3, 5, 7] {
+            _ = try await harness.execute(input, subject: "u", live: MemoryStore(base))
+            await harness.waitForShadows()
+        }
+        let pending = await reporter.drainPending()
+        XCTAssertEqual(pending.count, 1)
+        let top = await reporter.top(1)
+        XCTAssertEqual(top.first?.count, 4)
+    }
+}
