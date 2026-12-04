@@ -10,7 +10,9 @@ import Foundation
 /// | Role                          | Port            | Reads             | Writes                         |
 /// |-------------------------------|-----------------|-------------------|--------------------------------|
 /// | legacy, serving               | `RecordingPort` | live, recorded    | live, recorded                 |
-/// | candidate, serving            | `StagingPort`   | live, recorded    | buffered, committed on success |
+/// | candidate, serving (canary,   | `StagingPort`   | live, recorded    | buffered, committed on success |
+/// |   primary)                    |                 |                   |                                |
+/// | candidate, `candidateOnly`    | the live port   | live              | live (no fallback to protect)  |
 /// | either side, shadow           | `ReplayPort`    | replayed record   | captured, never reach live     |
 public protocol EffectPort: Sendable {
     /// Reads a value (a row, a cached response, a remote-config entry, the time).

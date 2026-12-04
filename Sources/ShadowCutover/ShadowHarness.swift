@@ -100,7 +100,9 @@ public struct HarnessCounters: Sendable, Hashable {
     public internal(set) var matches = 0
     public internal(set) var divergences = 0
     public internal(set) var shadowFailures = 0
-    /// Admitted requests where the candidate threw while serving and legacy handled it.
+    /// Admitted requests where the candidate threw while serving and legacy then handled
+    /// the input, or (in `candidateOnly`) any candidate error the caller did not cause by
+    /// cancelling.
     public internal(set) var servingFailures = 0
     /// Requests per reason. Not exclusive: a request that was not sampled and ran in a
     /// stage with no shadow counts under both `notSampled` and `noShadowAtStage`.
@@ -131,8 +133,9 @@ public struct RegressionCapture<Input: Sendable>: Sendable {
 ///   detached task after the serving side has returned.
 /// - **The shadow side cannot cause side effects.** It runs against a `ReplayPort`
 ///   that serves the serving side's recorded reads and captures its writes.
-/// - **A candidate that throws while serving has caused no side effects** (its writes
-///   were staged) and legacy serves the request instead (except in `candidateOnly`).
+/// - **In `canary` and `primaryWithFallback`, a candidate that throws while serving has
+///   caused no side effects** (its writes were staged) and legacy serves the request
+///   instead. In `candidateOnly` it writes live and its error is thrown.
 /// - **Comparison work is bounded** by `ShadowBudget`.
 /// - **Only fingerprints leave the device** unless `RegressionCapture` is configured.
 public actor ShadowHarness<Input: Sendable, Output: Encodable & Sendable> {
@@ -190,7 +193,9 @@ public actor ShadowHarness<Input: Sendable, Output: Encodable & Sendable> {
     ///     only for canary bucketing. It is hashed locally and never reported.
     ///   - live: the real effects: database, network, clock.
     /// - Throws: whatever the serving implementation throws. In stages with a
-    ///   fallback, a candidate error is not thrown; legacy's result (or error) is.
+    ///   fallback, a candidate error is not thrown; legacy's result (or error) is. If the
+    ///   caller's task is cancelled, the error is rethrown as is, with no fallback and no
+    ///   evidence recorded.
     public func execute(_ input: Input, subject: String, live: any EffectPort) async throws -> Served<Output> {
         // One snapshot per request: actor re-entrancy means the stage may change while
         // this request awaits, and every decision below must use the same routing.

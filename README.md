@@ -73,7 +73,8 @@ flowchart LR
    | Role | Port | Reads | Writes |
    |---|---|---|---|
    | legacy, serving | `RecordingPort` | live, recorded | live, recorded |
-   | candidate, serving | `StagingPort` | live, recorded | buffered, committed only if the candidate returns |
+   | candidate, serving (canary, primary) | `StagingPort` | live, recorded | buffered, committed only if the candidate returns |
+   | candidate, `candidateOnly` | the live port | live | live (no fallback, so no staging, as legacy did) |
    | either side, shadow | `ReplayPort` | the serving side's recorded reads | captured, never reach live |
 
    The shadow sees exactly the data the serving side saw, so a difference in output is a
@@ -151,7 +152,7 @@ try await telemetry.upload(batch)
 Add it to a project:
 
 ```swift
-.package(url: "https://github.com/rajatslakhina/shadow-cutover-harness-kit.git", from: "1.0.7")
+.package(url: "https://github.com/rajatslakhina/shadow-cutover-harness-kit.git", from: "1.0.8")
 ```
 
 ## Design decisions
@@ -160,7 +161,7 @@ Add it to a project:
 |---|---|---|
 | Side effects only through an injected `EffectPort` | It is the only way to make shadowing safe. It also gives the shadow the exact data the serving side read. | Shadow against a copy of the database: expensive on a phone, and still different from what the serving side read. |
 | Shadow runs **after** the serving side, from recorded reads | The user never waits, and the inputs are identical. | Run both concurrently: the user's latency becomes max(legacy, candidate), and reads can differ between the two runs. |
-| Candidate writes are staged while it serves | If the candidate throws, nothing it did has happened, so legacy can serve the request from scratch. | Let the candidate write live and fall back on error: half-applied writes, then legacy applies them again. |
+| Candidate writes are staged while it serves (canary and primary) | If the candidate throws, nothing it did has happened, so legacy can serve the request from scratch. In `candidateOnly` there is no fallback, so the candidate writes live. | Let the candidate write live and fall back on error: half-applied writes, then legacy applies them again. |
 | Compare canonical documents, writes included | The two implementations rarely share a Swift type, and paths are what fingerprints and rules need. | `Equatable` on a shared output type: forces the rewrite to keep the old model, and says nothing about writes. |
 | Fingerprints are paths and kinds only, with redacted keys | Enough to find the bug, nothing worth leaking. | Upload sampled payloads: the fastest way to turn a migration into a privacy incident. |
 | Promotion slow, rollback fast and straight to shadow | Being wrong costs more on the way up than on the way down. | Symmetric thresholds, or stepping down one stage: keeps a bad candidate serving some users while evidence accumulates. |
