@@ -197,11 +197,19 @@ public final class CutoverLab {
         let transitions = await controller.transitions
         let total = await controller.transitionCount
         // Diff on the controller's running count, not the (capped) log's length.
-        let fresh = min(max(total - seenTransitions, 0), transitions.count)
+        let fresh = Self.freshTransitions(total: total, seen: seenTransitions, logCount: transitions.count)
         for transition in transitions.suffix(fresh) {
             log("\(revision.rawValue): \(transition.from) → \(transition.to) (\(Self.describe(transition)))")
         }
         seenTransitions = total
+    }
+
+    /// How many of the newest log entries the timeline has not shown yet. Uses the
+    /// controller's running count, because the log itself stops growing at its cap.
+    static func freshTransitions(total: Int, seen: Int, logCount: Int) -> Int {
+        let (unseen, overflow) = total.subtractingReportingOverflow(seen)
+        guard !overflow else { return logCount }
+        return min(max(unseen, 0), logCount)
     }
 
     private func log(_ text: String) {

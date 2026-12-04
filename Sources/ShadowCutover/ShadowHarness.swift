@@ -462,11 +462,13 @@ public actor ShadowHarness<Input: Sendable, Output: Encodable & Sendable> {
         return .skipped(reason)
     }
 
-    /// True only when the *caller's* task was cancelled. A `CancellationError` an
-    /// implementation throws on its own (say, after cancelling its own task group) is an
-    /// ordinary failure: it falls back to legacy and counts against the candidate.
+    /// True when the *caller's* task was cancelled, whatever error that surfaced as
+    /// (`CancellationError`, `URLError(.cancelled)`, …): the request is abandoned, so it
+    /// is neither served by a fallback nor counted. A `CancellationError` an
+    /// implementation throws on its own, with no caller cancellation (say, after
+    /// cancelling its own task group), is an ordinary failure.
     static func isCancellation(_ error: any Error) -> Bool {
-        error is CancellationError && Task.isCancelled
+        Task.isCancelled
     }
 }
 

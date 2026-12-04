@@ -361,6 +361,27 @@ final class ShadowHarnessTests: XCTestCase {
         XCTAssertNil(saturated)
     }
 
+    func testCallerCancellationSurfacingAsAnotherErrorIsStillNotEvidence() async throws {
+        let gate = Gate()
+        // Like a URLSession call: once the caller is cancelled it throws URLError(.cancelled).
+        let networked: ShadowHarness<Int, Doubled>.Implementation = { _, _ in
+            await gate.wait()
+            throw URLError(.cancelled)
+        }
+        let harness = try makeHarness(initialStage: .primaryWithFallback, candidate: networked)
+        let base = self.base
+        let request = Task { try await harness.execute(1, subject: "u", live: MemoryStore(base)) }
+        while await gate.waiting == 0 { await Task.yield() }
+        request.cancel()
+        await gate.open()
+        let result = await request.result
+        XCTAssertThrowsError(try result.get()) { XCTAssertEqual(($0 as? URLError)?.code, .cancelled) }
+        let stats = await harness.controller.stats
+        XCTAssertEqual(stats.total, 0, "an abandoned request is neither a failure nor a match")
+        let counters = await harness.counters
+        XCTAssertEqual(counters.fallbacks, 0)
+    }
+
     func testACandidateThrowingCancellationErrorItselfFallsBackAndCounts() async throws {
         let selfCancelling: ShadowHarness<Int, Doubled>.Implementation = { _, _ in throw CancellationError() }
         let serving = try makeHarness(initialStage: .primaryWithFallback, candidate: selfCancelling)

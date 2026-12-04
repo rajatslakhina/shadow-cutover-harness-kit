@@ -101,7 +101,8 @@ flowchart LR
    it) and goes straight back to `shadow`. Lowering `maxStage` demotes at once: that is the
    kill switch. While serving, a candidate error counts against the candidate only if
    legacy then handles the same input; an input both reject is a match. (In
-   `candidateOnly`, where there is no fallback, every non-cancellation error counts.)
+   `candidateOnly`, where there is no fallback, every error counts unless the caller
+   cancelled the request.)
 
    Evidence is unbiased by sampling: each request gets one admission decision up front
    (sampled, and a shadow slot reserved, held through the serving call until the shadow's
@@ -150,7 +151,7 @@ try await telemetry.upload(batch)
 Add it to a project:
 
 ```swift
-.package(url: "https://github.com/rajatslakhina/shadow-cutover-harness-kit.git", from: "1.0.6")
+.package(url: "https://github.com/rajatslakhina/shadow-cutover-harness-kit.git", from: "1.0.7")
 ```
 
 ## Design decisions
@@ -243,7 +244,7 @@ Add it to a project:
 
 ## Tests
 
-104 XCTest cases (92 for `ShadowCutover`, 12 for `ShadowCutoverUI`). The ones that matter
+106 XCTest cases (93 for `ShadowCutover`, 13 for `ShadowCutoverUI`). The ones that matter
 most check a property against an implementation built to break it:
 
 - a candidate that writes an analytics event in shadow: the write never reaches the live
@@ -259,8 +260,8 @@ most check a property against an implementation built to break it:
   successes are;
 - a read that threw on the serving side replays as the same failure, and a candidate
   output that cannot be encoded counts against the candidate, as does a
-  `CancellationError` the candidate throws itself (only the caller's cancellation is
-  exempt);
+  `CancellationError` the candidate throws itself; only the caller's cancellation is
+  exempt, whatever error it surfaces as (a `URLError(.cancelled)`, say);
 - every serving path (shared failure, fallback, failed commit, legacy error, caller
   cancellation) returns its slot, and a request still serving holds its slot so a
   concurrent one is reported saturated; `waitForShadows()` stays blocked while a shadow
@@ -279,7 +280,7 @@ most check a property against an implementation built to break it:
 Run on macOS with Xcode 27.2 (Swift 6.4.2), after `rm -rf .build`:
 
 - `swift build -Xswiftc -warnings-as-errors`: **Build complete**, no warnings.
-- `swift test -Xswiftc -warnings-as-errors`: **104 tests, 0 failures**.
+- `swift test -Xswiftc -warnings-as-errors`: **106 tests, 0 failures**.
 - CI (`.github/workflows/ci.yml`, on GitHub's `macos-15` runner) repeats the clean build and
   the tests with warnings as errors, and builds both libraries for the iOS Simulator.
   Results are on the [Actions page](https://github.com/rajatslakhina/shadow-cutover-harness-kit/actions).

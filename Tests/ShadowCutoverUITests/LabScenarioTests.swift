@@ -65,6 +65,13 @@ final class LabScenarioTests: XCTestCase {
         XCTAssertGreaterThan(lab.regressionCases, 0, "the GBP divergence was captured for replay")
     }
 
+    func testTimelineKeepsLoggingAfterTheControllerLogIsFull() {
+        XCTAssertEqual(CutoverLab.freshTransitions(total: 40, seen: 32, logCount: 32), 8)
+        XCTAssertEqual(CutoverLab.freshTransitions(total: 33, seen: 32, logCount: 32), 1)
+        XCTAssertEqual(CutoverLab.freshTransitions(total: 100, seen: 0, logCount: 32), 32)
+        XCTAssertEqual(CutoverLab.freshTransitions(total: 5, seen: 5, logCount: 5), 0)
+    }
+
     func testDefaultStateShowsTheRealWindowSize() {
         let lab = CutoverLab(configuration: demoConfiguration)
         XCTAssertEqual(lab.stats.capacity, 100)
