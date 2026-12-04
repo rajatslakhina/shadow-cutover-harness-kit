@@ -3,12 +3,15 @@ import SwiftUI
 
 /// A dashboard for one feature's cutover: the stage, the evidence window against its
 /// budget, what the fingerprints say, and the timeline of decisions.
+///
+/// The host owns the `CutoverLab` (for example in `@State` on its `App`), so the lab
+/// and its harness are created once, not on every re-initialisation of this view.
 public struct CutoverLabView: View {
-    @State private var lab: CutoverLab
+    private let lab: CutoverLab
     private let autoplay: LabScenario?
 
-    public init(configuration: LabConfiguration, autoplay: LabScenario? = nil) {
-        _lab = State(initialValue: CutoverLab(configuration: configuration))
+    public init(lab: CutoverLab, autoplay: LabScenario? = nil) {
+        self.lab = lab
         self.autoplay = autoplay
     }
 
@@ -26,6 +29,9 @@ public struct CutoverLabView: View {
                 .padding()
             }
             .navigationTitle("Shadow cutover")
+            #if os(iOS)
+            .navigationBarTitleDisplayMode(.inline)
+            #endif
         }
         .task {
             if let autoplay { await lab.play(autoplay) }
@@ -46,7 +52,7 @@ public struct CutoverLabView: View {
     }
 
     private var evidenceCard: some View {
-        Card(title: "Evidence window (this stage)") {
+        Card(title: "Evidence window · last \(lab.stats.capacity) samples · this stage") {
             HStack {
                 Metric(label: "match", value: lab.stats.matches, tint: .green)
                 Metric(label: "diverge", value: lab.stats.divergences, tint: .red)
@@ -73,12 +79,17 @@ public struct CutoverLabView: View {
     }
 
     private var promotionText: String {
-        if lab.stage == .primaryWithFallback || lab.stage == .candidateOnly {
-            return "At the furthest stage remote config allows. Retiring legacy is a human decision."
+        if lab.stage >= lab.maxStage {
+            return "At the furthest stage remote config allows (\(lab.maxStage)). Going further is a human decision."
         }
         let needed = lab.budget.minComparisons
-        let have = min(lab.stats.comparisons, needed)
-        return "Promotion needs \(needed) comparisons inside budget: \(have)/\(needed)."
+        if lab.stats.comparisons < needed {
+            return "Promotion needs \(needed) comparisons inside budget: \(lab.stats.comparisons)/\(needed)."
+        }
+        if lab.isOverBudget {
+            return "Held: the window is over budget. Ship a fixed candidate; a new revision starts again in shadow."
+        }
+        return "Evidence is in; promotion waits for the minimum dwell."
     }
 
     private var fingerprintCard: some View {

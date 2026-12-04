@@ -54,6 +54,13 @@ public final class CutoverLab {
     public private(set) var configurationNote: String?
     public let budget: DivergenceBudget
     public let canaryPercent: Int
+    public let maxStage: CutoverStage
+
+    /// The same test the controller applies, for display.
+    public var isOverBudget: Bool {
+        Double(stats.divergences) > budget.maxDivergenceRate * Double(stats.comparisons)
+            || Double(stats.candidateFailures) > budget.maxCandidateFailureRate * Double(stats.total)
+    }
 
     private let configuration: LabConfiguration
     private var revision: CandidateRevision
@@ -77,6 +84,7 @@ public final class CutoverLab {
         self.configurationNote = made.note
         self.budget = made.config.budget
         self.canaryPercent = made.config.canaryPercent
+        self.maxStage = made.config.maxStage
         let reporter = FingerprintReporter()
         self.reporter = reporter
         self.harness = Self.makeHarness(controller: made.controller, revision: revision, reporter: reporter, seed: configuration.trafficSeed)
