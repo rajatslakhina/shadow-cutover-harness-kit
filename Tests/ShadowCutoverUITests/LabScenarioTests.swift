@@ -46,6 +46,9 @@ final class LabScenarioTests: XCTestCase {
         XCTAssertTrue(lab.fingerprints.isEmpty)
         XCTAssertGreaterThan(lab.counters.servedByCandidate, 0)
         XCTAssertTrue(lab.events.contains { $0.text.contains("canary → primary + fallback") })
+        // v1's recorded divergences were replayed against v2 before it served, and all pass.
+        guard let replay = lab.lastReplay else { return XCTFail("expected a replay of v1's cases") }
+        XCTAssertTrue(replay.hasSuffix("against v2: 3 pass, 0 still diverge."), replay)
     }
 
     func testRollbackScenarioFallsBackThenRollsV2BackToShadow() async {
@@ -57,6 +60,24 @@ final class LabScenarioTests: XCTestCase {
         // Back in shadow, a GBP order shows up as legacy succeeding where v2 throws.
         let signatures = Set(lab.fingerprints.flatMap(\.fingerprint.signature))
         XCTAssertTrue(signatures.contains("valueMismatch@outcome"))
+        XCTAssertGreaterThan(lab.regressionCases, 0, "the GBP divergence was captured for replay")
+    }
+
+    func testDefaultStateShowsTheRealWindowSize() {
+        let lab = CutoverLab(configuration: demoConfiguration)
+        XCTAssertEqual(lab.stats.capacity, 100)
+        XCTAssertEqual(lab.events.count, 1)
+    }
+
+    func testV2RecordedGBPDivergencesPassWhenReplayedAgainstV3() async {
+        let lab = CutoverLab(configuration: demoConfiguration)
+        await lab.shipNextRevision() // v2
+        lab.setUnknownCurrencyTraffic(true)
+        await lab.run(requests: 60)  // v2 in shadow: GBP orders diverge and are captured
+        XCTAssertGreaterThan(lab.regressionCases, 0)
+        await lab.shipNextRevision() // v3
+        guard let replay = lab.lastReplay else { return XCTFail("expected a replay of v2's cases") }
+        XCTAssertTrue(replay.contains("against v3:") && replay.hasSuffix(" 0 still diverge."), replay)
     }
 
     func testV3MatchesLegacyOnUnknownCurrencyTraffic() async throws {
@@ -65,6 +86,7 @@ final class LabScenarioTests: XCTestCase {
         await lab.shipNextRevision()
         lab.setUnknownCurrencyTraffic(true)
         await lab.run(requests: 200)
+        XCTAssertGreaterThan(lab.unknownCurrencyRequests, 0, "the toggle must actually send GBP orders")
         XCTAssertEqual(lab.revisionName, "v3")
         XCTAssertEqual(lab.stats.divergences + lab.counters.divergences, 0)
         XCTAssertEqual(lab.stage, .primaryWithFallback)

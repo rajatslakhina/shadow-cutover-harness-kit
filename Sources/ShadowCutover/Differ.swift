@@ -153,7 +153,10 @@ public struct Differ: Sendable {
     /// compared as Int64 and only the (exact) difference is widened for the tolerance.
     private func integersWithinTolerance(_ a: Int64, _ b: Int64, _ tolerance: Double) -> Bool {
         let (difference, overflow) = a.subtractingReportingOverflow(b)
-        if overflow { return false }
+        if overflow {
+            // The gap exceeds Int64.max; only an enormous tolerance could cover it.
+            return Double(a) - Double(b) <= tolerance && Double(b) - Double(a) <= tolerance
+        }
         // `magnitude` is a UInt64, so this is safe even for Int64.min.
         return Double(difference.magnitude) <= tolerance
     }

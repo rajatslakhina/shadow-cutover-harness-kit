@@ -1,31 +1,34 @@
 # ShadowCutover
 
-**Review 20% of the code, prove 100% of the behaviour.** A Swift package for replacing
-legacy code in an iOS app with code a coding agent wrote, without anyone reading every
-line: run the new code in the shadow of the old one on real traffic, compare what each
-did, and cut over only when the evidence says they behave the same.
+**Don't read every line an agent wrote. Make its behaviour checkable on real traffic.**
+A Swift package for replacing legacy code in an iOS app with code a coding agent wrote:
+run the new code in the shadow of the old one on real requests, compare what each did
+(including its side effects), ship only the *shape* of each difference off the phone,
+and cut over through a state machine that promotes slowly and rolls back fast.
 
 [![CI](https://github.com/rajatslakhina/shadow-cutover-harness-kit/actions/workflows/ci.yml/badge.svg)](https://github.com/rajatslakhina/shadow-cutover-harness-kit/actions/workflows/ci.yml)
 ![Swift 6](https://img.shields.io/badge/Swift-6-orange) ![iOS 17+ · macOS 14+](https://img.shields.io/badge/platforms-iOS%2017%2B%20·%20macOS%2014%2B-blue) ![License: MIT](https://img.shields.io/badge/license-MIT-lightgrey)
 
-Demo app: (added after the companion repo is pushed — see below)
+Demo app: (link added once the companion repo is published)
 
 ## Why this matters
 
-Anthropic recently described [moving the API that serves Claude from Python to Rust](https://www.anthropic.com/research/migrating-api-to-rust).
-The team had no Rust experts and did not do strict line-by-line review of the generated
-code. The new service shadowed the old one on production traffic until the responses
-matched, and engineers looked closely at only about 20% of the code. In their words: "as
-long as you can boil something down to make it verifiable, you don't have to look at
-every line."
+When Anthropic [migrated its Messages API from Python to Rust](https://www.anthropic.com/research/migrating-api-to-rust),
+Claude wrote a first version of the core request path in about a week. Trusting it was
+the hard part. The existing integration tests were coupled to the Python implementation
+(an audit of the ported tests found more than 100 weakened assertions), and in April the
+Rust version passed about 98% of its tests while only about a quarter of inputs matched
+on production traffic. What closed the gap was shadowing: run both versions on live
+requests, record the *shape* of each difference rather than the user's data, group the
+differences by fingerprint (one bug tends to leave the same fingerprint on every request
+it affects), and have agents fix each kind and add a test that fails on the old code. In
+the post's words, verification, not generation, had become the bottleneck.
 
-Most iOS apps have their own version of that legacy service: a hand-rolled JSON parser,
-an Objective-C repository on Core Data, a pricing routine nobody wants to touch. A coding
-agent will happily rewrite it in an afternoon. The hard part is what comes next: how does
-a team ship code that nobody read line by line, to millions of phones, where rolling
-back takes days of App Store review?
-
-An app is not a server, so the server recipe does not carry over as-is:
+Most iOS apps have their own legacy service: a hand-rolled JSON parser, an Objective-C
+repository on Core Data, a pricing routine nobody wants to touch. A coding agent will
+rewrite it in an afternoon. Shipping that rewrite to millions of phones, where a rollback
+waits on App Store review, needs the same kind of verification, but a phone changes the
+problem:
 
 - **The shadow must not cause side effects.** Running the candidate "just to compare"
   must not write to the database twice, fire an analytics event or call the network.
@@ -34,10 +37,19 @@ An app is not a server, so the server recipe does not carry over as-is:
 - **User data must stay on the phone.** You need to know *that* and *where* the two
   implementations disagree, not *what* the user's order contained.
 - **Cutover needs a state machine, not a flag.** Shadow, canary, primary with fallback,
-  then legacy can go, with promotion slow and evidence-gated and rollback fast.
+  then legacy can go, with promotion evidence-gated and rollback fast.
 
-This package is those four pieces as code, each tested against implementations that
-deliberately break the property it claims.
+This package is those four pieces as code, plus the regression loop that turns each
+recorded difference into a case an agent must make pass. Each piece is tested against an
+implementation built to break the property it claims.
+
+| In the Rust migration | In this package |
+|---|---|
+| Replay the model's output to the Rust side, so both work from the same input | `ReplayPort` replays the serving side's recorded reads into the shadow |
+| Record where a difference is and how big, not the text | `DivergenceFingerprint`: `kind@path-shape`, no values |
+| Group differences by fingerprint, one row per bug | Stable FNV-1a fingerprint id; `FingerprintReporter` de-duplicates |
+| Agents fix each kind and add a test that fails on the old code | `RegressionCorpus` + `RegressionReplayer` |
+| Cut over without taking the service offline | `CutoverController`: shadow → canary → primary with fallback |
 
 ## How it works
 
@@ -81,10 +93,13 @@ flowchart LR
    million phones is one row, and it is the same row on every launch.
 
 4. **A per-feature cutover state machine.** `CutoverController` moves
-   `shadow → canary → primaryWithFallback → candidateOnly`. Promotion needs a full window
-   of comparisons within the divergence and failure budgets, plus a minimum dwell, and
-   never passes the `maxStage` remote config allows. Rollback needs less evidence and goes
-   straight back to `shadow`. Lowering `maxStage` demotes at once: that is the kill switch.
+   `shadow → canary → primaryWithFallback → candidateOnly`. Promotion needs at least
+   `minComparisons` comparisons in the evidence window, both the divergence and failure
+   rates within budget, and a minimum dwell, and it never passes the `maxStage` remote
+   config allows. Rollback needs no more evidence than promotion (`validated()` enforces
+   it) and goes straight back to `shadow`. Lowering `maxStage` demotes at once: that is the
+   kill switch. While serving, a candidate error counts against the candidate only if
+   legacy then handles the same input; an input both reject is a match.
 
 5. **Divergences become regression tests.** In internal builds, `RegressionCapture`
    stores each new divergence's input, recorded reads and legacy observation.
@@ -97,6 +112,7 @@ flowchart LR
 ```swift
 import ShadowCutover
 
+let reporter = FingerprintReporter()
 let controller = try CutoverController(
     feature: "order-parser",
     candidateRevision: "2026.12.1",      // a new candidate build starts again in shadow
@@ -117,12 +133,16 @@ let harness = ShadowHarness<OrderPayload, OrderSummary>(
 
 let served = try await harness.execute(payload, subject: installID, live: liveStore)
 show(served.value)   // never waits on the comparison
+
+// Later, on the app's own schedule: upload new fingerprints (paths and kinds only).
+let batch = await reporter.drainPending()
+try await telemetry.upload(batch)
 ```
 
 Add it to a project:
 
 ```swift
-.package(url: "https://github.com/rajatslakhina/shadow-cutover-harness-kit.git", from: "1.0.0")
+.package(url: "https://github.com/rajatslakhina/shadow-cutover-harness-kit.git", from: "1.0.2")
 ```
 
 ## Design decisions
@@ -138,12 +158,14 @@ Add it to a project:
 | Evidence is tagged with an epoch | A slow shadow that started under one routing cannot count towards the next stage. | A plain counter: a comparison that started in `canary` could promote `shadow`. |
 | `candidateOnly` needs a human to raise `maxStage` | "Legacy can be deleted" is a decision, not a threshold. | Auto-promote all the way: removes the fallback on the strength of local evidence alone. |
 | FNV-1a for buckets and fingerprint ids | Stable across launches and devices. | `Hasher`: seeded per process, so canary users would flip and every fingerprint would look new. |
+| The demo dashboard (`ShadowCutoverUI`) lives in the package | `swift test` then pins every scenario the demo README describes (held, promoted, rolled back, replayed). | Keep the lab only in the app: its claims would rest on screenshots, with no test behind them. |
 
 ## Bounded by construction
 
 - Comparisons in flight per harness: `ShadowBudget.maxConcurrentShadows` (default 2). When it is
   full, comparison is skipped (`.saturated`), never queued.
-- Shadow wall-clock: `timeout` (default 250 ms); a timeout counts as a candidate failure.
+- Shadow wall-clock: `timeout` (default 250 ms, clamped to 1 ms–60 s). A candidate shadow
+  that times out counts as a candidate failure; a legacy shadow that times out is skipped.
 - Shadow writes: `maxShadowWrites` (default 64). Recorded serving-side events:
   `maxRecordedEvents` (default 256); past it the request is served but not compared.
 - Divergences per comparison: 32, then the fingerprint is marked truncated. Normaliser
@@ -163,13 +185,24 @@ Add it to a project:
   performs I/O.
 - **There is no memory budget.** Swift cannot attribute heap use to a task. Memory is
   bounded indirectly, through the concurrency, write, recording and divergence caps.
+- **The shadow costs CPU and battery.** Every sampled request runs a second
+  implementation on the device. The mitigations are the sampling rate, background
+  priority and the concurrency cap; pick the rate per feature.
 - **Timeouts are cooperative.** A candidate that ignores cancellation keeps its shadow
-  slot until it returns. The concurrency cap stops a stuck candidate from piling up more.
-- **The controller is per process.** Its window lives in memory, so it does not persist
-  across launches or combine evidence across devices. In this design, fleet-wide decisions
-  are made by people (or a backend) from uploaded fingerprints and rates, and expressed
+  slot, and the harness itself (the shadow task holds it), until it returns. The
+  concurrency cap stops a stuck candidate from piling up more.
+- **The controller is per process.** Its window, epoch and dwell clock live in memory, so
+  they restart on every launch and do not combine evidence across devices. Pass
+  `initialStage` from persisted or remote state; otherwise a long dwell (the default is
+  a day) will in practice never elapse inside one app session. Fleet-wide decisions are
+  made by people (or a backend) from uploaded fingerprints and rates, and expressed
   through `maxStage`. The on-device controller only moves within that cap and rolls back
   locally.
+- **At primary, legacy is the shadow, and it can only replay what the candidate read.** If
+  legacy needs a read the candidate skipped, the comparison is skipped
+  (`legacyShadowFailed`) rather than counted, so a candidate that silently drops a read
+  produces no evidence at that stage. Watch the skip counters, and catch such drops in
+  shadow, where the candidate replays legacy's reads and fails loudly.
 - **Some equivalences are approximations.** Errors match on "both failed", not on error
   type. `opaqueIdentifier` checks type, not reuse of the same ID across fields. Unordered
   arrays sort by serialisation, so a tolerance does not apply across their elements.
@@ -185,12 +218,12 @@ Add it to a project:
 
 | Module | Contents |
 |---|---|
-| `ShadowCutover` | `ShadowHarness`, `CutoverController`, `CutoverConfig`, `EffectPort` (`RecordingPort`, `StagingPort`, `ReplayPort`), `CanonicalValue`, `Normalizer`, `Differ`, `DivergenceFingerprint`, `RedactionPolicy`, `FingerprintReporter`, `RegressionCorpus`, `RegressionReplayer`, `StableHash`, `StableBucket`, `SplitMix64` |
-| `ShadowCutoverUI` | `CutoverLabView` and `CutoverLab`: a dashboard that drives the real harness with synthetic order traffic, a legacy parser and three agent-written candidate revisions. |
+| `ShadowCutover` | `ShadowHarness`, `ShadowBudget`, `RegressionCapture`, `CutoverController`, `CutoverConfig`, `EffectPort` (`RecordingPort`, `StagingPort`, `ReplayPort`), `CanonicalValue`, `Normalizer`, `Differ`, `DivergenceFingerprint`, `RedactionPolicy`, `FingerprintReporter`, `RegressionCorpus`, `RegressionReplayer`, `StableHash`, `StableBucket`, `SplitMix64` |
+| `ShadowCutoverUI` | `CutoverLabView` and `CutoverLab`: a dashboard that drives the real harness with synthetic order traffic, a legacy parser and three hand-written candidate revisions that simulate typical agent-rewrite bugs. |
 
 ## Tests
 
-75 XCTest cases (65 for `ShadowCutover`, 10 for `ShadowCutoverUI`). The ones that matter
+85 XCTest cases (73 for `ShadowCutover`, 12 for `ShadowCutoverUI`). The ones that matter
 most check a property against an implementation built to break it:
 
 - a candidate that writes an analytics event in shadow: the write never reaches the live
@@ -198,11 +231,13 @@ most check a property against an implementation built to break it:
 - a candidate that reads a key legacy never read: the shadow fails with `unrecordedRead`
   and the live store sees no such read;
 - a candidate that writes and then throws while serving: none of its writes reach live,
-  legacy serves, and the failure is counted;
+  legacy serves, and the failure is counted; an input both sides reject is not;
+- a slow shadow that finishes after a rollback: its evidence is dropped, not counted in
+  the new stage;
 - a candidate that puts an e-mail address in its output: the fingerprint names the path
   and contains neither the address nor any digit;
 - the regression replayer reports the buggy candidate as still diverging, and passes only
-  the fix;
+  the fix; in the lab, v1's recorded divergences all pass against v2 before it serves;
 - bucket and fingerprint ids are checked against literals computed outside Swift, so
   swapping in the process-seeded `Hasher` fails the test;
 - 2^53 + 1 vs 2^53 diverges (it would not through `Double`), and normalisation rules are
@@ -213,7 +248,7 @@ most check a property against an implementation built to break it:
 Run on macOS with Xcode 27.2 (Swift 6.4.2), after `rm -rf .build`:
 
 - `swift build -Xswiftc -warnings-as-errors`: **Build complete**, no warnings.
-- `swift test -Xswiftc -warnings-as-errors`: **75 tests, 0 failures**.
+- `swift test -Xswiftc -warnings-as-errors`: **85 tests, 0 failures**.
 - CI (`.github/workflows/ci.yml`, on GitHub's `macos-15` runner) repeats the clean build and
   the tests with warnings as errors, and builds both libraries for the iOS Simulator.
   Results are on the [Actions page](https://github.com/rajatslakhina/shadow-cutover-harness-kit/actions).

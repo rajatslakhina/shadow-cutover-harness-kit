@@ -19,10 +19,17 @@ public struct WindowStats: Sendable, Hashable {
         self.capacity = capacity
     }
 
-    /// Matches + divergences: the denominator of the divergence rate.
-    public var comparisons: Int { matches + divergences }
+    /// Matches + divergences: the denominator of the divergence rate. Saturating, so
+    /// values passed to the public initialiser cannot make it trap.
+    public var comparisons: Int { Self.saturatingSum(matches, divergences) }
     /// Every sample in the window: the denominator of the failure rate.
-    public var total: Int { matches + divergences + candidateFailures }
+    public var total: Int { Self.saturatingSum(comparisons, candidateFailures) }
+
+    private static func saturatingSum(_ a: Int, _ b: Int) -> Int {
+        let (sum, overflow) = a.addingReportingOverflow(b)
+        guard overflow else { return sum }
+        return b > 0 ? Int.max : Int.min
+    }
 
     /// Divergences / comparisons, or 0 with no comparisons. For display only; the
     /// controller compares counts, so it never divides.
@@ -124,11 +131,18 @@ public enum ConfigDecision: Sendable, Hashable {
 
 /// The per-feature cutover state machine.
 ///
-/// Promotion is slow and evidence-gated: a full `minComparisons` window inside
-/// budget, the minimum dwell elapsed, and never past `config.maxStage`. Rollback is
+/// Promotion is slow and evidence-gated: at least `minComparisons` comparisons in the
+/// window, both rates inside budget, the minimum dwell elapsed, and never past
+/// `config.maxStage`. Rollback is
 /// fast: it needs only `minRollbackEvidence` samples and always goes straight back
 /// to `shadow`, not one stage down. Every transition starts a new epoch with an empty
-/// window, because evidence gathered under one routing does not describe another.
+/// window, because evidence gathered under one routing does not describe another. For
+/// the same reason, a config that changes `canaryPercent` while in `canary` also starts
+/// a new epoch.
+///
+/// The controller lives in memory: its window, epoch and dwell clock start again on
+/// every launch. Pass `initialStage` from persisted or remote state, or a long
+/// `minimumDwellSeconds` will never elapse inside one process.
 ///
 /// Key a controller by feature *and* candidate revision: a new build of the
 /// candidate is a different implementation and starts again in `shadow`.
@@ -232,10 +246,15 @@ public actor CutoverController {
         }
         if valid == config { return .unchanged }
         guard valid.version > config.version else { return .rejectedStale }
+        let previous = config
         config = valid
         if stage > valid.maxStage {
             transition(to: valid.maxStage, reason: .killSwitch)
             return .appliedAndDemoted(to: valid.maxStage)
+        }
+        if stage == .canary, valid.canaryPercent != previous.canaryPercent {
+            // Different users are now on each side: start the evidence again.
+            newEpoch()
         }
         return .applied
     }
@@ -288,6 +307,10 @@ public actor CutoverController {
             log.removeFirst(log.count - Self.transitionLogCapacity)
         }
         stage = newStage
+        newEpoch()
+    }
+
+    private func newEpoch() {
         epoch &+= 1 // wraps after 2^64 transitions; equality is all the epoch is used for
         window.reset()
         stageEnteredAt = now()

@@ -50,6 +50,13 @@ public final class CutoverLab {
     public private(set) var fingerprints: [FingerprintReporter.Entry] = []
     public private(set) var events: [LabEvent] = []
     public private(set) var unknownCurrencyTraffic = false
+    /// GBP orders sent so far (all revisions).
+    public private(set) var unknownCurrencyRequests = 0
+    /// Regression cases captured for the current revision. The lab captures them
+    /// because it plays an internal build; production builds ship fingerprints only.
+    public private(set) var regressionCases = 0
+    /// The result of replaying the previous revision's cases against this one.
+    public private(set) var lastReplay: String?
     public private(set) var isRunning = false
     public private(set) var configurationNote: String?
     public let budget: DivergenceBudget
@@ -67,6 +74,7 @@ public final class CutoverLab {
     private var controller: CutoverController
     private var harness: ShadowHarness<OrderPayload, OrderSummary>
     private var reporter: FingerprintReporter
+    private var corpus: RegressionCorpus
     private var traffic: TrafficGenerator
     private let store = DemoStore()
     private var seenTransitions = 0
@@ -85,11 +93,16 @@ public final class CutoverLab {
         self.budget = made.config.budget
         self.canaryPercent = made.config.canaryPercent
         self.maxStage = made.config.maxStage
+        self.stats = WindowStats(matches: 0, divergences: 0, candidateFailures: 0, capacity: made.controller.windowCapacity)
         let reporter = FingerprintReporter()
+        let corpus = RegressionCorpus()
         self.reporter = reporter
-        self.harness = Self.makeHarness(controller: made.controller, revision: revision, reporter: reporter, seed: configuration.trafficSeed)
+        self.corpus = corpus
+        self.harness = Self.makeHarness(
+            controller: made.controller, revision: revision, reporter: reporter, corpus: corpus, seed: configuration.trafficSeed
+        )
         self.traffic = TrafficGenerator(seed: configuration.trafficSeed)
-        log("Candidate \(revision.rawValue) shipped behind the harness (\(revision.summary)).")
+        log("Candidate \(revision.rawValue) shipped behind the harness: \(revision.summary)")
     }
 
     /// Sends `count` synthetic requests through the harness, one at a time, waiting
@@ -108,20 +121,46 @@ public final class CutoverLab {
     }
 
     /// Ships the next candidate revision. A new revision is a new implementation, so
-    /// it gets a new controller and starts again in shadow with an empty window.
+    /// it gets a new controller and starts again in shadow with an empty window. Before
+    /// it serves anything, the previous revision's recorded divergences are replayed
+    /// against it: the loop a coding agent would be asked to make pass.
     public func shipNextRevision() async {
         guard !isRunning, let next = revision.next else { return }
+        isRunning = true
+        defer { isRunning = false }
+        let previous = revision
+        let recorded = await corpus.all()
         revision = next
         let made = Self.makeController(configuration: configuration, revision: next)
         controller = made.controller
         reporter = FingerprintReporter()
-        harness = Self.makeHarness(controller: made.controller, revision: next, reporter: reporter, seed: configuration.trafficSeed)
+        corpus = RegressionCorpus()
+        harness = Self.makeHarness(
+            controller: made.controller, revision: next, reporter: reporter, corpus: corpus, seed: configuration.trafficSeed
+        )
         revisionName = next.rawValue
         revisionSummary = next.summary
         hasNextRevision = next.next != nil
         seenTransitions = 0
-        log("Candidate \(next.rawValue) shipped (\(next.summary)); back to shadow with an empty window.")
+        log("Candidate \(next.rawValue) shipped: \(next.summary) Back to shadow with an empty window.")
+        lastReplay = await Self.replay(recorded, from: previous, against: next)
+        if let lastReplay { log(lastReplay) }
         await refresh()
+    }
+
+    private static func replay(_ cases: [RegressionCase], from previous: CandidateRevision, against next: CandidateRevision) async -> String? {
+        guard !cases.isEmpty else { return nil }
+        var passing = 0
+        for regression in cases {
+            let verdict = await RegressionReplayer.replay(
+                regression,
+                decode: { try JSONDecoder().decode(OrderPayload.self, from: $0) },
+                candidate: { payload, effects in try await CandidateOrderParser.parse(payload, revision: next, effects: effects) },
+                normalizer: orderNormalizer
+            )
+            if verdict == .passes { passing += 1 }
+        }
+        return "Replayed \(cases.count) recorded \(previous.rawValue) divergences against \(next.rawValue): \(passing) pass, \(cases.count - passing) still diverge."
     }
 
     public func setUnknownCurrencyTraffic(_ enabled: Bool) {
@@ -153,6 +192,8 @@ public final class CutoverLab {
         stats = await controller.stats
         counters = await harness.counters
         fingerprints = await reporter.top(4)
+        regressionCases = await corpus.all().count
+        unknownCurrencyRequests = traffic.unknownCurrencyOrders
         let transitions = await controller.transitions
         if transitions.count > seenTransitions {
             for transition in transitions.dropFirst(seenTransitions) {
@@ -200,6 +241,7 @@ public final class CutoverLab {
         controller: CutoverController,
         revision: CandidateRevision,
         reporter: FingerprintReporter,
+        corpus: RegressionCorpus,
         seed: UInt64
     ) -> ShadowHarness<OrderPayload, OrderSummary> {
         ShadowHarness(
@@ -211,6 +253,7 @@ public final class CutoverLab {
             normalizer: orderNormalizer,
             budget: ShadowBudget(timeout: .seconds(2), maxConcurrentShadows: 1),
             reporter: reporter,
+            capture: RegressionCapture(corpus: corpus) { payload in try? JSONEncoder().encode(payload) },
             samplingSeed: seed
         )
     }

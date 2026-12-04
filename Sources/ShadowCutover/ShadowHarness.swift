@@ -3,8 +3,13 @@ import Foundation
 /// Limits on what a shadow run may cost. None of them can affect the request being
 /// served: they bound only the comparison work.
 public struct ShadowBudget: Sendable {
-    /// Wall-clock limit for the shadow side. A candidate that exceeds it is a failure.
+    /// Wall-clock limit for the shadow side, clamped to `timeoutRange` by `init`. A
+    /// candidate shadow that exceeds it is a candidate failure; a legacy shadow that
+    /// exceeds it is skipped.
     public var timeout: Duration
+    /// 1 ms to 60 s. A zero or negative timeout would fail every candidate shadow; a
+    /// huge one could overflow the sleep deadline.
+    public static let timeoutRange: ClosedRange<Duration> = .milliseconds(1) ... .seconds(60)
     /// Shadows allowed in flight at once. Past this, new requests skip comparison
     /// (`.saturated`) rather than queueing work behind the user.
     public var maxConcurrentShadows: Int
@@ -26,7 +31,7 @@ public struct ShadowBudget: Sendable {
         maxDivergencesPerComparison: Int = 32,
         priority: TaskPriority = .background
     ) {
-        self.timeout = timeout
+        self.timeout = min(max(timeout, Self.timeoutRange.lowerBound), Self.timeoutRange.upperBound)
         self.maxConcurrentShadows = max(1, maxConcurrentShadows)
         self.maxShadowWrites = max(0, maxShadowWrites)
         self.maxRecordedEvents = max(0, maxRecordedEvents)
@@ -245,9 +250,21 @@ public actor ShadowHarness<Input: Sendable, Output: Encodable & Sendable> {
             if Self.isCancellation(error) { throw error }
             // Nothing the candidate wrote has reached `live`, so legacy can serve from scratch.
             tally.fallbacks.saturatingIncrement()
-            await controller.record(.candidateFailure, epoch: snapshot.epoch)
-            let fallback = try await legacy(input, live)
+            let fallback: Output
+            do {
+                fallback = try await legacy(input, live)
+            } catch {
+                if Self.isCancellation(error) { throw error }
+                // Both sides rejected the input (a malformed payload, say). That is the
+                // "both failed" equivalence the shadow comparison uses, so it is evidence
+                // *for* the candidate, not against it. Legacy's error reaches the caller.
+                tally.servedByLegacy.saturatingIncrement()
+                await controller.record(.match, epoch: snapshot.epoch)
+                throw error
+            }
             tally.servedByLegacy.saturatingIncrement()
+            // Only now is it a candidate failure: legacy handled what the candidate could not.
+            await controller.record(.candidateFailure, epoch: snapshot.epoch)
             return Served(value: fallback, servedBy: .legacy, fellBack: true, shadow: skip(.candidateFellBack))
         }
         // A commit failure is the live store failing, not the candidate: it is thrown,

@@ -94,6 +94,13 @@ final class NormalizerDifferTests: XCTestCase {
         XCTAssertTrue(result.isMatch)
     }
 
+    func testIntegerToleranceSurvivesASubtractionOverflow() {
+        let wide = Normalizer(defaultTolerance: 1e300)
+        XCTAssertTrue(Differ().diff(legacy: .integer(.max), candidate: .integer(-1), normalizer: wide).isMatch)
+        XCTAssertFalse(Differ().diff(legacy: .integer(.max), candidate: .integer(-1), normalizer: Normalizer()).isMatch)
+        XCTAssertFalse(Differ().diff(legacy: .integer(.min), candidate: .integer(1), normalizer: Normalizer(defaultTolerance: 5)).isMatch)
+    }
+
     func testEachDivergenceKindIsReportedAtItsPath() throws {
         let result = try diff(
             #"{"gone":1,"list":[1,2],"kind":"a","n":{"x":1}}"#,

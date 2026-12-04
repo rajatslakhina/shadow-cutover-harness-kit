@@ -27,7 +27,7 @@ final class RegressionTests: XCTestCase {
     func testReplayFailsForTheBuggyCandidateAndPassesForTheFix() async throws {
         let cases = try await capturedCorpus()
         guard let regression = cases.first else { return XCTFail("expected a captured case") }
-        let decode: (Data) throws -> Int = { try JSONDecoder().decode(Int.self, from: $0) }
+        let decode: @Sendable (Data) throws -> Int = { try JSONDecoder().decode(Int.self, from: $0) }
 
         // The replayer has to be able to fail, or a green corpus proves nothing.
         let stillBroken = await RegressionReplayer.replay(regression, decode: decode, candidate: buggyCandidate, normalizer: Normalizer())
@@ -37,7 +37,7 @@ final class RegressionTests: XCTestCase {
         XCTAssertEqual(fixed, .passes)
     }
 
-    func testReplayIsIsolatedFromLiveToo() async throws {
+    func testReplayRefusesUnrecordedReadsAndUndecodableInput() async throws {
         let cases = try await capturedCorpus()
         guard let regression = cases.first else { return XCTFail("expected a captured case") }
         let wandering: @Sendable (Int, any EffectPort) async throws -> Doubled = { input, effects in

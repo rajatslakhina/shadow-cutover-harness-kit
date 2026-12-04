@@ -98,6 +98,44 @@ final class ShadowHarnessTests: XCTestCase {
         XCTAssertEqual(counters.fallbacks, 1)
     }
 
+    func testAnInputBothSidesRejectIsNotACandidateFailureWhileServing() async throws {
+        // -1 makes both `legacyImpl` and `goodCandidate` throw.
+        let harness = try makeHarness(initialStage: .primaryWithFallback)
+        do {
+            _ = try await harness.execute(-1, subject: "u", live: MemoryStore(base))
+            XCTFail("legacy's error must reach the caller")
+        } catch {
+            XCTAssertEqual(error as? TestError, .boom)
+        }
+        let stats = await harness.controller.stats
+        XCTAssertEqual(stats.candidateFailures, 0)
+        XCTAssertEqual(stats.matches, 1, "both failed: the same equivalence the shadow comparison uses")
+        let stage = await harness.controller.currentStage
+        XCTAssertEqual(stage, .primaryWithFallback)
+    }
+
+    func testAShadowThatFinishesAfterARollbackDoesNotCountInTheNewStage() async throws {
+        let slow: ShadowHarness<Int, Doubled>.Implementation = { input, effects in
+            try await Task.sleep(for: .milliseconds(200))
+            return try await legacyImpl(input, effects)
+        }
+        // Canary at 0%: every subject is served by legacy and shadowed by the slow candidate.
+        let harness = try makeHarness(config: testConfig(canaryPercent: 0), initialStage: .canary, candidate: slow)
+        let served = try await harness.execute(1, subject: "u", live: MemoryStore(base))
+        await harness.controller.forceRollback()
+        let outcome = await served.shadow.outcome
+        XCTAssertEqual(outcome, .match)
+        let stats = await harness.controller.stats
+        XCTAssertEqual(stats.total, 0, "a comparison from the canary epoch must not count in shadow")
+    }
+
+    func testShadowTimeoutIsClampedToASaneRange() {
+        XCTAssertEqual(ShadowBudget(timeout: .zero).timeout, .milliseconds(1))
+        XCTAssertEqual(ShadowBudget(timeout: .seconds(-5)).timeout, .milliseconds(1))
+        XCTAssertEqual(ShadowBudget(timeout: .seconds(Int64.max)).timeout, .seconds(60))
+        XCTAssertEqual(ShadowBudget(timeout: .milliseconds(300)).timeout, .milliseconds(300))
+    }
+
     func testCandidateServingCommitsItsWritesAndLegacyShadowsIt() async throws {
         let live = MemoryStore(base)
         let harness = try makeHarness(initialStage: .primaryWithFallback)

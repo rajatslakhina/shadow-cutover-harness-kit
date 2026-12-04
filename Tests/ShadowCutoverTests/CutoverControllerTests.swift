@@ -21,6 +21,7 @@ final class CutoverConfigTests: XCTestCase {
         rejects(testConfig(minComparisons: 0), .minComparisonsOutOfRange)
         rejects(testConfig(minComparisons: 101), .minComparisonsOutOfRange)
         rejects(testConfig(minRollbackEvidence: 0), .minRollbackEvidenceOutOfRange)
+        rejects(testConfig(minComparisons: 5, minRollbackEvidence: 6), .rollbackEvidenceExceedsPromotionEvidence)
         rejects(testConfig(maxDivergenceRate: .infinity), .rateOutOfRange)
         rejects(testConfig(maxCandidateFailureRate: -0.1), .rateOutOfRange)
         rejects(testConfig(minimumDwellSeconds: .nan), .dwellOutOfRange)
@@ -155,6 +156,36 @@ final class CutoverControllerTests: XCTestCase {
         clock.advance(.seconds(61))
         let later = await c.record(.match, epoch: 0)
         XCTAssertEqual(later, .promoted(to: .canary))
+    }
+
+    func testLoweringMaxStageOneStepDemotesToThatStage() async throws {
+        let c = try controller(testConfig(version: 1), stage: .primaryWithFallback)
+        let decision = await c.apply(testConfig(version: 2, maxStage: .canary))
+        XCTAssertEqual(decision, .appliedAndDemoted(to: .canary))
+        let transitions = await c.transitions
+        XCTAssertEqual(transitions.last, Transition(from: .primaryWithFallback, to: .canary, reason: .killSwitch))
+    }
+
+    func testChangingTheCanarySplitStartsANewEpoch() async throws {
+        let c = try controller(testConfig(version: 1, canaryPercent: 10), stage: .canary)
+        await c.record(.match, epoch: 0)
+        let decision = await c.apply(testConfig(version: 2, canaryPercent: 50))
+        XCTAssertEqual(decision, .applied)
+        let snapshot = await c.snapshot()
+        XCTAssertNotEqual(snapshot.epoch, 0, "evidence gathered under the 10% split must not count under 50%")
+        let stats = await c.stats
+        XCTAssertEqual(stats.total, 0)
+        // A sampling-rate change does not move users between sides: same epoch.
+        let before = snapshot.epoch
+        await c.apply(testConfig(version: 3, samplingRate: 0.5, canaryPercent: 50))
+        let after = await c.snapshot().epoch
+        XCTAssertEqual(before, after)
+    }
+
+    func testWindowStatsArithmeticSaturatesInsteadOfTrapping() {
+        let stats = WindowStats(matches: .max, divergences: 1, candidateFailures: 1, capacity: 1)
+        XCTAssertEqual(stats.comparisons, .max)
+        XCTAssertEqual(stats.total, .max)
     }
 
     func testTransitionLogIsBounded() async throws {

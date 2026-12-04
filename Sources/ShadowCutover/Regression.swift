@@ -79,7 +79,7 @@ public enum RegressionReplayer {
 
     public static func replay<Input: Sendable, Output: Encodable & Sendable>(
         _ regression: RegressionCase,
-        decode: (Data) throws -> Input,
+        decode: @Sendable (Data) throws -> Input,
         candidate: @escaping @Sendable (Input, any EffectPort) async throws -> Output,
         normalizer: Normalizer,
         budget: ShadowBudget = ShadowBudget(timeout: .seconds(5))

@@ -3,9 +3,10 @@ import ShadowCutover
 
 // The demo's feature: turning an order payload from the server into the summary the
 // checkout screen shows, and caching it. The legacy path is a hand-rolled
-// `JSONSerialization` parser of the kind an Objective-C-era app accumulates; the
-// candidate is the `Codable` rewrite a coding agent produced. Revisions v1–v3 of the
-// candidate carry the kinds of bugs that pass a skim review and a happy-path unit test.
+// `JSONSerialization` parser of the kind an Objective-C-era app accumulates. The
+// candidate stands in for the `Codable` rewrite a coding agent would produce: it is
+// hand-written for this demo, and its revisions v1–v3 carry the kinds of bugs that pass
+// a skim review and a happy-path unit test.
 
 /// The raw bytes from the server. `Codable` so regression cases can store it.
 struct OrderPayload: Sendable, Codable, Hashable {
@@ -112,9 +113,9 @@ enum CandidateRevision: String, CaseIterable, Sendable {
 
     var summary: String {
         switch self {
-        case .v1: return "drops qty-0 lines, rounds halves to even"
-        case .v2: return "v1 bugs fixed; throws on an unknown currency"
-        case .v3: return "unknown currency priced at par, like legacy"
+        case .v1: return "Drops qty-0 lines and rounds halves to even."
+        case .v2: return "Fixes both v1 bugs, but throws on an unknown currency."
+        case .v3: return "Prices an unknown currency at par, like legacy."
         }
     }
 
@@ -187,20 +188,20 @@ let orderNormalizer = Normalizer(rules: [
 ])
 
 /// The live side for the demo: an in-memory key-value store with illustrative
-/// exchange rates (not real market data). GBP is deliberately missing.
+/// exchange rates (not real market data). GBP is deliberately missing. It keeps one
+/// cache entry per order and is never pruned: fine for a demo session of a few thousand
+/// requests, not a model for a real store.
 actor DemoStore: EffectPort {
     private var values: [String: Data] = [
         "fx/USD": Data("1".utf8),
         "fx/EUR": Data("1.5".utf8),
         "fx/JPY": Data("0.5".utf8),
     ]
-    private(set) var writeCount = 0
 
     func read(_ key: String) async throws -> Data? { values[key] }
 
     func write(_ key: String, _ value: Data) async throws {
         values[key] = value
-        writeCount.saturatingAdd(1)
     }
 }
 
@@ -216,6 +217,8 @@ struct TrafficGenerator: Sendable {
     private var rng: SplitMix64
     private var counter = 0
     var includeUnknownCurrency = false
+    /// GBP orders generated so far, so tests can check the toggle really changes traffic.
+    private(set) var unknownCurrencyOrders = 0
 
     init(seed: UInt64) {
         rng = SplitMix64(seed: seed)
@@ -237,6 +240,7 @@ struct TrafficGenerator: Sendable {
         let currency: String
         if includeUnknownCurrency, rng.next() % 5 == 0 {
             currency = "GBP"
+            unknownCurrencyOrders.saturatingAdd(1)
         } else {
             currency = pick(Self.currencies) ?? "USD"
         }

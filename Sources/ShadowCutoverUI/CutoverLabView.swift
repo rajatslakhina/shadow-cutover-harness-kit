@@ -42,7 +42,7 @@ public struct CutoverLabView: View {
         VStack(alignment: .leading, spacing: 4) {
             Text("\(CutoverLab.feature) · candidate \(lab.revisionName)")
                 .font(.headline)
-            Text("Agent-written Codable parser vs. the legacy JSONSerialization one. \(lab.revisionSummary).")
+            Text("Simulated agent-written Codable parser vs. the legacy JSONSerialization one. \(lab.revisionSummary)")
                 .font(.subheadline)
                 .foregroundStyle(.secondary)
             if let note = lab.configurationNote {
@@ -109,10 +109,13 @@ public struct CutoverLabView: View {
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
                 }
-                Text("Paths and kinds only: no order IDs, names or amounts.")
+                Text("Paths and kinds only: no order IDs, names or amounts. Counts are since this candidate shipped; the evidence window above holds only the last \(lab.stats.capacity) samples.")
                     .font(.footnote)
                     .foregroundStyle(.secondary)
             }
+            Text("Regression cases kept on this device for replay: \(lab.regressionCases) (internal builds only; they contain the order).")
+                .font(.footnote)
+                .foregroundStyle(.secondary)
         }
     }
 

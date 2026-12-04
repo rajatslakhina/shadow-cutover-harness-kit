@@ -60,6 +60,18 @@ final class EffectPortTests: XCTestCase {
         XCTAssertEqual(liveWrites, [EffectWrite(key: "k", value: bytes("a")), EffectWrite(key: "j", value: bytes("b"))])
     }
 
+    func testStagingKeepsEveryWritePastItsRecordingBudget() async throws {
+        let live = MemoryStore()
+        let staging = StagingPort(base: live, maxEvents: 1)
+        try await staging.write("a", bytes("1"))
+        try await staging.write("b", bytes("2"))
+        try await staging.commit()
+        let liveWrites = await live.writes
+        XCTAssertEqual(liveWrites.count, 2, "no side effect is dropped")
+        let log = await staging.log()
+        XCTAssertTrue(log.overflowed, "but the run is marked so it is not compared")
+    }
+
     func testRecordingKeepsForwardingPastItsBudget() async throws {
         let live = MemoryStore()
         let recorder = RecordingPort(base: live, maxEvents: 1)

@@ -34,15 +34,16 @@ public enum CutoverStage: Int, Sendable, Hashable, Codable, Comparable, CaseIter
 public struct DivergenceBudget: Sendable, Hashable, Codable {
     /// Comparisons (matches + divergences) the window needs before a promotion.
     public var minComparisons: Int
-    /// Samples the window needs before a rollback can fire. Smaller than
-    /// `minComparisons` on purpose: rolling back should need less evidence than
-    /// promoting.
+    /// Samples the window needs before a rollback can fire. Must not exceed
+    /// `minComparisons` (`validated()` enforces it): rolling back should never need
+    /// more evidence than promoting.
     public var minRollbackEvidence: Int
     /// Highest acceptable divergences / comparisons, in 0...1.
     public var maxDivergenceRate: Double
     /// Highest acceptable candidate failures / all samples, in 0...1. A failure is a
-    /// candidate that threw while serving, or a shadow candidate that timed out, read
-    /// an unrecorded key, or exceeded its write budget.
+    /// candidate that threw while serving on an input legacy then handled, or a shadow
+    /// candidate that timed out, read an unrecorded key, or exceeded its write budget.
+    /// An input both sides reject counts as a match.
     public var maxCandidateFailureRate: Double
     /// Minimum time in a stage before promoting out of it, in seconds (0...30 days).
     public var minimumDwellSeconds: Double
@@ -107,6 +108,7 @@ public struct CutoverConfig: Sendable, Hashable, Codable {
         case canaryPercentOutOfRange
         case minComparisonsOutOfRange
         case minRollbackEvidenceOutOfRange
+        case rollbackEvidenceExceedsPromotionEvidence
         case rateOutOfRange
         case dwellOutOfRange
     }
@@ -124,6 +126,9 @@ public struct CutoverConfig: Sendable, Hashable, Codable {
         }
         guard budget.minRollbackEvidence >= 1, budget.minRollbackEvidence <= windowCapacity else {
             throw ValidationError.minRollbackEvidenceOutOfRange
+        }
+        guard budget.minRollbackEvidence <= budget.minComparisons else {
+            throw ValidationError.rollbackEvidenceExceedsPromotionEvidence
         }
         for rate in [budget.maxDivergenceRate, budget.maxCandidateFailureRate] {
             guard rate.isFinite, (0...1).contains(rate) else { throw ValidationError.rateOutOfRange }
